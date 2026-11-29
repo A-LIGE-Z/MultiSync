@@ -1,0 +1,2095 @@
+package dev.multisync.app.ui
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.multisync.app.R
+import dev.multisync.app.data.RuleEntity
+import dev.multisync.app.data.Settings
+import dev.multisync.app.data.TaskLog
+import dev.multisync.app.data.TransferRecord
+import dev.multisync.app.sync.SyncTransferState
+import dev.multisync.app.sync.SyncScope
+import dev.multisync.core.AppRule
+import dev.multisync.core.ArchivedFile
+import dev.multisync.core.BackupRule
+import dev.multisync.core.CatalogRelease
+import dev.multisync.core.InstalledApp
+import dev.multisync.core.PRIVATE_DATA_DIR
+import dev.multisync.core.VersionRelation
+import dev.multisync.core.SyncJson
+import dev.multisync.core.normalizeRemoteDirectory
+import dev.multisync.core.remoteChildPath
+import dev.multisync.core.applicationFolderName
+import dev.multisync.core.appUploadPath
+import dev.multisync.core.backupUploadPath
+import dev.multisync.core.effectiveBackupPrivateData
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.UUID
+import kotlinx.coroutines.delay
+import kotlinx.serialization.encodeToString
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.darkColorScheme
+import top.yukonga.miuix.kmp.theme.lightColorScheme
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+fun SyncApp(model: SyncViewModel) {
+    ObserveFileAccess(model)
+    ObserveLocalNetworkAccess(model)
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val entities by model.rules.collectAsStateWithLifecycle()
+    val logs by model.logs.collectAsStateWithLifecycle()
+    val status by model.status.collectAsStateWithLifecycle()
+    val message by model.message.collectAsStateWithLifecycle()
+    val transferState by model.transfer.collectAsStateWithLifecycle()
+    val syncRunning by model.syncRunning.collectAsStateWithLifecycle()
+    val root by model.rootStatus.collectAsStateWithLifecycle()
+    val apps = remember(entities) { entities.filter { it.kind == "app" }.mapNotNull { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() } }
+    val backups = remember(entities) { entities.filter { it.kind == "backup" }.mapNotNull { runCatching { SyncJson.decodeFromString<BackupRule>(it.payload) }.getOrNull() } }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var recordsTab by rememberSaveable { mutableStateOf("download") }
+    var taskRunId by rememberSaveable { mutableStateOf(0L) }
+    var detail by rememberSaveable { mutableStateOf("") }
+    var appPayload by rememberSaveable { mutableStateOf("") }
+    var backupPayload by rememberSaveable { mutableStateOf("") }
+    var comparedPackage by rememberSaveable { mutableStateOf("") }
+    var backupApkGroupKey by rememberSaveable { mutableStateOf("") }
+    var privateDataRuleId by rememberSaveable { mutableStateOf("") }
+    var versionFromSoftware by rememberSaveable { mutableStateOf(false) }
+    var connectionFromVersions by rememberSaveable { mutableStateOf(false) }
+    val appDraft = remember(appPayload) { appPayload.takeIf(String::isNotEmpty)?.let { SyncJson.decodeFromString<AppRule>(it) } }
+    val backupDraft = remember(backupPayload) { backupPayload.takeIf(String::isNotEmpty)?.let { SyncJson.decodeFromString<BackupRule>(it) } }
+    val pageState = rememberSaveableStateHolder()
+    val activity = LocalActivity.current
+    val appContext = LocalContext.current
+    val dark = settings.theme == "dark" || (settings.theme == "system" && isSystemInDarkTheme())
+    val labels = listOf("软件", "文件备份", "记录", "设置")
+    val icons = listOf(Icons.Outlined.Apps, Icons.Outlined.Folder, Icons.Outlined.SwapVert, Icons.Outlined.Settings)
+    fun closeDetail() {
+        detail = when {
+            detail == "version" -> if (versionFromSoftware) "" else "versions"
+            detail == "connection" && connectionFromVersions -> "versions"
+            else -> ""
+        }
+        connectionFromVersions = false
+    }
+    fun newBackup() {
+        backupPayload = SyncJson.encodeToString(BackupRule(UUID.randomUUID().toString(), "", "", settings.fileUploadPath, followUploadPath = true))
+        detail = "backup"
+    }
+    fun selectApplication(selected: InstalledApp) {
+        appPayload = SyncJson.encodeToString(apps.firstOrNull { it.packageName == selected.packageName } ?: AppRule(
+            UUID.randomUUID().toString(), selected.label, selected.packageName, remoteChildPath(settings.softwareUploadPath, applicationFolderName(selected.label)),
+            publish = !selected.isSplit, subscribe = selected.isSplit, followUploadPath = true, applicationName = selected.label,
+        ))
+        detail = "app"
+    }
+    SideEffect { activity?.let { WindowCompat.getInsetsController(it.window, it.window.decorView).apply {
+        isAppearanceLightStatusBars = !dark
+        isAppearanceLightNavigationBars = !dark
+    } } }
+    LaunchedEffect(message) { if (message.isNotBlank()) { delay(7000); model.dismissMessage() } }
+    BackHandler(enabled = detail.isNotEmpty()) { closeDetail() }
+    val updatePrompt by model.updatePrompt.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { model.checkUpdateOnLaunch() }
+    LaunchedEffect(updatePrompt) {
+        val prompt = updatePrompt ?: return@LaunchedEffect
+        val current = runCatching { appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName }.getOrNull().orEmpty()
+        android.app.AlertDialog.Builder(appContext)
+            .setTitle("发现新版本 ${prompt.latest}")
+            .setMessage("GitHub 上有新版本${if (current.isNotBlank()) "（当前 $current）" else ""}。是否立即更新？忽略本次后，等更高的新版本再提示。")
+            .setPositiveButton("立即更新") { _, _ -> model.dismissUpdatePrompt(); model.downloadAndInstallUpdate(prompt) }
+            .setNegativeButton("忽略本次更新") { _, _ -> model.ignoreUpdate(prompt.latest) }
+            .setCancelable(false)
+            .show()
+    }
+    MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val wide = maxWidth >= 840.dp
+            val title = when (detail) {
+                "picker" -> "选择应用"
+                "app" -> "软件规则"
+                "backup" -> "备份规则"
+                "connection" -> "OpenList 连接"
+                "schedule" -> "设备与调度"
+                "appearance" -> "外观"
+                "file-access" -> "文件访问权限"
+                "configuration-backup" -> "配置备份"
+                "about" -> "关于"
+                "versions" -> "版本对比"
+                "files" -> "已备份文件"
+                "backupRules" -> "文件备份规则"
+                "taskLogs" -> "任务详情"
+                "deployGuide" -> "Termux 部署 OpenList"
+                "default-app-rule" -> "软件默认规则"
+                "recent-tasks" -> "最近任务"
+                "version" -> "版本详情"
+                "backup-version" -> "版本详情"
+                "private-data" -> "私有目录文件"
+                else -> labels.getOrElse(tab) { "多端同步" }
+            }
+            val selectedPrivateDataRule = remember(apps, privateDataRuleId) { apps.firstOrNull { it.id == privateDataRuleId } }
+            val headerAction: (() -> Unit)? = when {
+                detail == "picker" -> ({ model.loadInstalledApps(true) })
+                detail == "versions" || detail == "version" -> ({ model.loadRemoteVersions(force = true) })
+                detail == "backup-version" -> ({
+                    model.scanBackupApks(force = true)
+                    if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = true)
+                })
+                detail == "private-data" && selectedPrivateDataRule != null -> ({ model.loadPrivateDataBackups(selectedPrivateDataRule, force = true) })
+                detail == "backupRules" -> ({ newBackup() })
+                else -> null
+            }
+            Scaffold(
+                topBar = {
+                    if (detail.isNotEmpty()) {
+                        AppHeader(title, { closeDetail() },
+                            if (detail in listOf("picker", "versions", "version", "backup-version", "private-data")) Icons.Outlined.Refresh else Icons.Outlined.Add, headerAction)
+                    } else {
+                        Box(Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface).windowInsetsPadding(
+                            WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)))
+                    }
+                },
+                bottomBar = { if (!wide && detail.isEmpty() && !WindowInsets.isImeVisible) NavigationBar {
+                    labels.forEachIndexed { index, label -> NavigationBarItem(tab == index, { tab = index }, icons[index], label) }
+                } },
+            ) { padding ->
+                Row(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+                    if (wide && detail.isEmpty()) NavigationRail(Modifier.fillMaxHeight(), defaultWindowInsetsPadding = false) {
+                        labels.forEachIndexed { index, label -> NavigationRailItem(tab == index, { tab = index }, icons[index], label) }
+                    }
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (message.isNotBlank()) UiCard(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), PaddingValues(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                AppText(message, Modifier.weight(1f), size = 12.sp, color = MiuixTheme.colorScheme.primary, maxLines = 3)
+                                IconButton(onClick = model::dismissMessage) { Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(18.dp)) }
+                            }
+                        }
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            val key = when (detail) { "app" -> "app-${appDraft?.id}"; "backup" -> "backup-${backupDraft?.id}"; "version" -> "version-$comparedPackage"; "backup-version" -> "backup-version-$backupApkGroupKey"; "private-data" -> "private-data-$privateDataRuleId"; "" -> "tab-$tab"; else -> detail }
+                            pageState.SaveableStateProvider(key) {
+                                when (detail) {
+                                    "picker" -> InstalledAppPicker(model, ::selectApplication, ::closeDetail, existingPackages = apps.map { it.packageName }.toSet(), onQuickToggle = { app, add -> model.quickToggleApp(app, add) })
+                                    "app" -> appDraft?.let { AppEditor(it, model, ::closeDetail) { rule -> privateDataRuleId = rule.id; detail = "private-data" } }
+                                    "backup" -> backupDraft?.let { BackupEditor(it, model, ::closeDetail) }
+                                    "connection" -> ConnectionEditor(settings, model, ::closeDetail, { detail = "deployGuide" })
+                                    "schedule" -> ScheduleEditor(settings, model, ::closeDetail)
+                                    "appearance" -> AppearancePage(settings, model)
+                                    "file-access" -> FileAccessPage(model)
+                                    "configuration-backup" -> ConfigurationBackupPage(model)
+                                    "about" -> AboutPage(model)
+                                    "versions" -> RemoteVersionsPage(model, { comparedPackage = it; versionFromSoftware = false; detail = "version" }, { connectionFromVersions = true; detail = "connection" })
+                                    "version" -> RemoteVersionDetails(model, comparedPackage, { section -> recordsTab = section; tab = 2; detail = "" })
+                                    "backup-version" -> BackupApkVersionDetails(model, backupApkGroupKey)
+                                    "private-data" -> selectedPrivateDataRule?.let { AppPrivateDataPage(it, model) }
+                                    "files" -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
+                                    "backupRules" -> BackupPage(backups, ::newBackup, { backupPayload = SyncJson.encodeToString(it); detail = "backup" })
+                                    "taskLogs" -> TaskLogsPage(logs.filter { it.runId == taskRunId })
+                                    "deployGuide" -> DeployGuidePage()
+                                    "default-app-rule" -> DefaultAppRulePage(model, ::closeDetail)
+                                    "recent-tasks" -> RecentTasksPage(logs) { id -> taskRunId = id; detail = "taskLogs" }
+                                    else -> when (tab) {
+                                        0 -> SoftwarePage(apps, model, { detail = "picker" },
+                                            { comparedPackage = it; versionFromSoftware = true; detail = "version" },
+                                            { section -> recordsTab = section; tab = 2; detail = "" }, { model.uploadLocalApk(it) }, { appPayload = SyncJson.encodeToString(it); detail = "app" }, { id -> taskRunId = id; detail = "taskLogs" }, { rule -> privateDataRuleId = rule.id; detail = "private-data" }, { groupKey -> backupApkGroupKey = groupKey; detail = "backup-version" })
+                                        1 -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
+                                        2 -> TransfersPage(model, recordsTab) { recordsTab = it }
+                                        3 -> SettingsHub(settings, root, model) { detail = it }
+                                    }
+                                }
+                            }
+                            if (detail.isEmpty() && (tab == 0 || tab == 1)) {
+                                Box(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 86.dp).size(54.dp)
+                                    .clip(CircleShape).background(MiuixTheme.colorScheme.secondaryContainer)
+                                    .clickable { if (tab == 0) model.syncNowSoftware() else model.syncNowBackups() }, contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Outlined.PlayArrow, if (tab == 0) "立即检查软件" else "立即检查文件备份", Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
+                                }
+                                Box(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 20.dp).size(54.dp)
+                                    .clip(CircleShape).background(MiuixTheme.colorScheme.primary)
+                                    .clickable { if (tab == 0) detail = "picker" else newBackup() }, contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Outlined.Add, if (tab == 0) "添加软件" else "添加文件备份规则", Modifier.size(28.dp), tint = Color.White)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppHeader(title: String, back: (() -> Unit)?, actionIcon: ImageVector, action: (() -> Unit)?) {
+    Column(Modifier.background(MiuixTheme.colorScheme.surface).windowInsetsPadding(
+        WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = if (back == null) 16.dp else 4.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (back != null) IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(22.dp)) }
+            AppText(title, Modifier.weight(1f), size = 18.sp, weight = FontWeight.SemiBold, maxLines = 1)
+            if (action != null) IconButton(onClick = action) { Icon(actionIcon, if (actionIcon == Icons.Outlined.Refresh) "刷新" else "添加规则", Modifier.size(23.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun PageColumn(content: @Composable ColumnScope.() -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 680.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@Composable
+private fun EditorLayout(label: String, save: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) { PageColumn(content) }
+        FooterAction(label, save)
+    }
+}
+
+@Composable
+private fun EmptyCard(title: String, description: String, icon: ImageVector, action: String? = null, onClick: () -> Unit = {}) {
+    UiCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(icon, null, Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AppText(title, weight = FontWeight.SemiBold)
+                AppText(description, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+            }
+        }
+        if (action != null) { Spacer(Modifier.height(14.dp)); ActionButton(action, onClick, Modifier.fillMaxWidth()) }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OverviewPage(settings: Settings, appCount: Int, backupCount: Int, logs: List<TaskLog>, status: String,
+    sync: () -> Unit, connect: () -> Unit, addApp: () -> Unit, openBackupRules: () -> Unit, openTaskDetail: (Long) -> Unit,
+    syncing: Boolean, progress: SyncTransferState?, onCancel: () -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    PageColumn {
+        UiCard {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(Icons.Outlined.Sync, null, Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    AppText(if (settings.baseUrl.isBlank()) "连接存储，开始同步" else status, weight = FontWeight.SemiBold, maxLines = 2)
+                    AppText(if (settings.baseUrl.isBlank()) "通过 OpenList 管理软件与备份" else "每 ${settings.intervalMinutes} 分钟检查", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            if (settings.baseUrl.isBlank()) {
+                ActionButton("连接 OpenList", connect, Modifier.fillMaxWidth())
+            } else if (syncing) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionButton("取消当前任务", onCancel, Modifier.weight(1f), primary = false)
+                    ActionButton("进行中…", {}, Modifier.weight(1f), enabled = false)
+                }
+            } else {
+                ActionButton("立即检查", sync, Modifier.fillMaxWidth())
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            UiCard(Modifier.weight(1f), PaddingValues(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AppText(appCount.toString(), size = 22.sp, weight = FontWeight.SemiBold)
+                    AppText("软件规则", size = 12.sp)
+                }
+            }
+            UiCard(Modifier.weight(1f), PaddingValues(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AppText(backupCount.toString(), size = 22.sp, weight = FontWeight.SemiBold)
+                    AppText("文件备份规则", size = 12.sp)
+                }
+            }
+        }
+        SectionLabel("快捷操作")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("添加软件", "从本机应用列表选择", Icons.Outlined.Apps, addApp)
+            GroupDivider()
+            MenuRow("文件备份规则", "归档软件生成的文件", Icons.Outlined.Folder, openBackupRules)
+        }
+        SectionLabel("最近任务")
+        if (syncing) {
+            val st = progress
+            val frac = st?.network?.fraction ?: st?.let { if (it.fileCount > 0) (it.fileIndex.toFloat() / it.fileCount).coerceIn(0f, 1f) else null }
+            Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AppText(
+                        listOfNotNull(st?.ruleName?.takeIf { it.isNotBlank() }, st?.stage?.takeIf { it.isNotBlank() }).joinToString(" · ").ifBlank { "正在检查…" },
+                        Modifier.weight(1f).basicMarquee(), size = 13.sp, weight = FontWeight.Medium, maxLines = 1)
+                    AppText(frac?.let { "${(it * 100).toInt()}%" } ?: "进行中", size = 12.sp, color = MiuixTheme.colorScheme.primary)
+                }
+                if (st?.fileName?.isNotBlank() == true) AppText(st.fileName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth().height(5.dp).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
+                    if (frac != null) Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
+                }
+                if ((st?.fileCount ?: 0) > 0) { Spacer(Modifier.height(4.dp)); AppText("文件 ${st!!.fileIndex}/${st.fileCount}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) }
+            }
+        }
+        val summaries = logs.filter { it.stage == "本轮汇总" }.take(10)
+        if (summaries.isEmpty()) {
+            UiCard {
+                AppText(if (logs.isEmpty()) "暂无任务记录" else "暂无汇总，执行一次「立即检查」后显示", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
+        } else {
+            summaries.forEachIndexed { index, s ->
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp, onClick = { openTaskDetail(s.runId) }) {
+                    AppText(s.message, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 5)
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        AppText(SimpleDateFormat("MM-dd HH:mm", locale).format(Date(s.time)), Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                        AppText("查看详情 ›", size = 12.sp, color = MiuixTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+        AppText("${settings.deviceName} · ${if (settings.unmeteredOnly) "仅 Wi‑Fi 自动同步" else "所有网络自动同步"}", Modifier.padding(start = 4.dp), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> Unit,
+    viewVersion: (String) -> Unit, openRecords: (String) -> Unit, uploadLocal: (AppRule) -> Unit, editRule: (AppRule) -> Unit,
+    openTaskDetail: (Long) -> Unit = {}, openPrivateData: (AppRule) -> Unit = {}, openBackupVersion: (String) -> Unit = {}) {
+    val state by model.remoteVersions.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
+    val installed by model.installedApps.collectAsStateWithLifecycle()
+    val downloads by model.apkDownloads.collectAsStateWithLifecycle()
+    val uploading by model.uploadingRules.collectAsStateWithLifecycle()
+    val backupApks by model.backupApks.collectAsStateWithLifecycle()
+    val archivedState by model.archivedFiles.collectAsStateWithLifecycle()
+    val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val appsSyncRunning by model.appsSyncRunning.collectAsStateWithLifecycle()
+    val logs by model.logs.collectAsStateWithLifecycle()
+    val latestSoftwareTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "软件检查" } }
+    var softwareTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val selectionMode = softwareTab == 0 && selectedPkgs.isNotEmpty()
+    fun togglePkg(pkg: String) { selectedPkgs = if (pkg in selectedPkgs) selectedPkgs - pkg else selectedPkgs + pkg }
+    BackHandler(enabled = selectionMode) { selectedPkgs = emptySet() }
+    val orderedRules = remember(rules, state.comparisons) {
+        rules.sortedBy { rule ->
+            val rel = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }?.relation
+            when (rel) {
+                VersionRelation.REMOTE_NEWER -> 0
+                VersionRelation.LOCAL_NEWER -> 1
+                VersionRelation.SAME -> 2
+                VersionRelation.NO_REMOTE -> 3
+                null -> 4
+            }
+        }
+    }
+    val installedPackages = remember(installed) { installed.map { it.packageName }.toSet() }
+    val remoteOnlyApps = remember(state.allVersions, installedPackages) {
+        if (installedPackages.isEmpty()) emptyList()
+        else state.allVersions
+            .filter { it.release.packageName !in installedPackages }
+            .groupBy { it.release.packageName }
+            .map { (_, list) ->
+                val sorted = list.sortedWith(
+                    compareByDescending<CatalogRelease> { it.release.versionCode }
+                        .thenByDescending { it.release.publishedAt }
+                )
+                sorted.first() to sorted.size
+            }
+            .sortedBy { it.first.release.label.lowercase() }
+    }
+    val remoteBackupApks = remember(archivedState.files) {
+        archivedState.files.filter { f ->
+            val rel = f.record.relativePath.ifBlank { f.record.originalName }
+            rel.endsWith(".apk", ignoreCase = true)
+        }
+    }
+    val backupGroups = remember(backupApks, remoteBackupApks, installed, fileDownloads) {
+        buildBackupApkGroups(backupApks, remoteBackupApks, installed, fileDownloads)
+    }
+    val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"), model::startApkDownload)
+    val locale = LocalConfiguration.current.locales[0]
+    LaunchedEffect(settings.baseUrl, settings.softwareUploadPath, settings.fileUploadPath) {
+        model.observeApkDownloads()
+        model.loadInstalledApps(force = true)
+        model.showCachedVersions()
+        model.scanBackupApks()
+        if (settings.baseUrl.isNotBlank()) model.loadRemoteVersions(force = false, silent = true)
+    }
+    LaunchedEffect(softwareTab, settings.baseUrl, settings.fileUploadPath) {
+        if (softwareTab == 2) {
+            model.scanBackupApks(force = false)
+            model.showCachedArchivedFiles()
+            if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = false, silent = true)
+        }
+    }
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("本地软件", { softwareTab = 0; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 0, compact = true)
+                ActionButton("远端软件", { softwareTab = 1; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 1, compact = true)
+                ActionButton("备份软件", { softwareTab = 2; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 2, compact = true)
+            }
+        }
+        if (appsTransfer.active && !appsTransfer.manualDownload) {
+            item { TransferCard(appsTransfer, cancel = model::cancelAppsSync, cancelLabel = "取消检查") }
+        } else if (appsSyncRunning) {
+            item {
+                TransferCard(
+                    SyncTransferState(active = true, ruleName = "软件检查", stage = "等待开始", scope = SyncScope.APPS),
+                    cancel = model::cancelAppsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
+        } else if (latestSoftwareTask != null && softwareTab == 0) {
+            item {
+                Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestSoftwareTask.runId) },
+                    insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("最近软件检查", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                        AppText("${formatTime(latestSoftwareTask.time, locale)} · 详情 ›", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    AppText(latestSoftwareTask.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                }
+            }
+        }
+        if (softwareTab == 0) {
+            if (selectionMode) {
+                item {
+                    UiCard(padding = PaddingValues(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AppText("已选 ${selectedPkgs.size}", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                            val allSel = rules.isNotEmpty() && selectedPkgs.size >= rules.size
+                            ActionButton(if (allSel) "取消全选" else "全选", {
+                                selectedPkgs = if (allSel) emptySet() else rules.map { it.packageName }.toSet()
+                            }, compact = true, primary = false)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val selRules = rules.filter { it.packageName in selectedPkgs }
+                            ActionButton("上传选中(${selectedPkgs.size})", { selectedPkgs = emptySet(); model.uploadSelectedApks(selRules) }, Modifier.weight(1f), compact = true)
+                            ActionButton("下载选中(${selectedPkgs.size})", {
+                                val lats = selRules.mapNotNull { r -> state.comparisons.firstOrNull { it.local.packageName == r.packageName }?.latest }
+                                selectedPkgs = emptySet(); model.downloadSelectedApks(lats)
+                            }, Modifier.weight(1f), compact = true, primary = false)
+                        }
+                    }
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText(if (state.loading) "正在读取远端 ${state.completedDirectories}/${state.totalDirectories}"
+                        else if (state.checkedAt > 0) "${formatTime(state.checkedAt, locale)} 检查" else "点击刷新读取版本",
+                        Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    ActionButton("刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
+                }
+            }
+            if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
+            if (rules.isEmpty()) {
+                item { EmptyCard("添加要同步的软件", "选择已安装应用，设置发布或订阅。", Icons.Outlined.Apps, "选择软件", add) }
+            } else {
+                item { SectionLabel("${rules.size} 个本地软件规则") }
+                items(orderedRules, key = { it.id }) { rule ->
+                    Card(Modifier.fillMaxWidth().combinedClickable(
+                        onClick = { if (selectionMode) togglePkg(rule.packageName) },
+                        onLongClick = { selectedPkgs = selectedPkgs + rule.packageName }),
+                        insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
+                        if (selectionMode) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(if (rule.packageName in selectedPkgs) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked, null,
+                                    Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
+                                AppText(if (rule.packageName in selectedPkgs) "已选择" else "点击选择", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(Modifier.clip(RoundedCornerShape(12.dp)).clickable { editRule(rule) }) {
+                                ApplicationIcon(model, rule.packageName, rule.name, 40.dp)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                AppText(rule.name, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                                AppText(rule.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                            }
+                            if (rule.effectiveBackupPrivateData(defaultAppRule)) {
+                                IconButton(onClick = { openPrivateData(rule) }) {
+                                    Icon(Icons.Outlined.Folder, "私有目录文件", Modifier.size(22.dp), tint = MiuixTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
+                        val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
+                        val latest = cmp?.latest
+                        val remoteMissing = latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
+                        AppVersionSummary(state, cmp, localInstalled)
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("版本详情", { viewVersion(rule.packageName) }, Modifier.weight(1f), primary = false, compact = true)
+                            when {
+                                cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) ->
+                                    if (rule.packageName in uploading) ActionButton("上传中", { openRecords("upload") }, Modifier.weight(1f), compact = true)
+                                    else ActionButton("上传本地安装包", { uploadLocal(rule) }, Modifier.weight(1f), compact = true)
+                                latest != null ->
+                                    if (downloads[rule.packageName]?.active == true) ActionButton("下载中", { openRecords("download") }, Modifier.weight(1f), compact = true)
+                                    else ActionButton("下载远端安装包", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, Modifier.weight(1f), compact = true)
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (softwareTab == 1) {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText(if (state.loading) "正在读取远端 ${state.completedDirectories}/${state.totalDirectories}"
+                        else if (state.checkedAt > 0) "共 ${remoteOnlyApps.size} 个远端软件 · ${formatTime(state.checkedAt, locale)} 检查"
+                        else "点击刷新读取其他设备上传的软件",
+                        Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    ActionButton("刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
+                }
+            }
+            if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
+            if (remoteOnlyApps.isEmpty() && !state.loading) {
+                item {
+                    UiCard {
+                        AppText(
+                            if (state.loaded) "暂无其他设备上传且本机未安装的软件" else "尚未读取远端版本，请点击刷新",
+                            size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                }
+            } else if (remoteOnlyApps.isNotEmpty()) {
+                item { SectionLabel("${remoteOnlyApps.size} 个远端软件（本机未安装）") }
+                items(remoteOnlyApps, key = { it.first.release.packageName }) { (latest, versionCount) ->
+                    val rel = latest.release
+                    val publisher = rel.publisherName.ifBlank { if (rel.publisherId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                    UiCard(padding = PaddingValues(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(Icons.Outlined.Apps, null, Modifier.size(32.dp), tint = MiuixTheme.colorScheme.primary)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                AppText(rel.label.ifBlank { rel.packageName }, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                                AppText(rel.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        AppText("远端最新：${versionLabel(rel.versionName, rel.versionCode)} · ${fmtBytes(rel.size, locale)}", size = 12.sp, maxLines = 2)
+                        Spacer(Modifier.height(3.dp))
+                        AppText("上传设备：$publisher · ${formatTime(rel.publishedAt, locale)}${if (versionCount > 1) " · 共 $versionCount 个版本" else ""}",
+                            size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                        Spacer(Modifier.height(10.dp))
+                        if (downloads[rel.packageName]?.active == true) {
+                            ActionButton("下载中", { openRecords("download") }, Modifier.fillMaxWidth(), compact = true)
+                        } else {
+                            ActionButton("下载远端安装包", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, Modifier.fillMaxWidth(), compact = true)
+                        }
+                    }
+                }
+            }
+        } else {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText(
+                        if (archivedState.loading) "正在读取文件备份中的安装包…"
+                        else "共 ${backupGroups.size} 个软件 · 本地 ${backupApks.size} 个 · 远端 ${remoteBackupApks.size} 个",
+                        Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2,
+                    )
+                    ActionButton("刷新", {
+                        model.scanBackupApks(force = true)
+                        if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = true)
+                    }, primary = false, enabled = !archivedState.loading)
+                }
+            }
+            if (archivedState.error.isNotBlank()) item { UiCard { AppText(archivedState.error, size = 12.sp, maxLines = 4) } }
+            if (backupGroups.isNotEmpty()) {
+                item { SectionLabel("${backupGroups.size} 个备份文件中的软件") }
+                items(backupGroups, key = { it.groupKey }) { group ->
+                    val latest = group.items.first()
+                    val latestRemote = latest.remoteFile
+                    val latestDl = latestRemote?.let { f ->
+                        fileDownloads[f.record.sha256 + "|" + f.record.relativePath + "|" + f.record.originalName]
+                    }
+                    val localCount = group.items.count { it.localApk != null }
+                    val remoteCount = group.items.count { it.remoteFile != null }
+                    val sourceSummary = buildList {
+                        if (localCount > 0) add("本地 $localCount 个")
+                        if (remoteCount > 0) add("远端 $remoteCount 个")
+                        if (group.items.size > 1) add("共 ${group.items.size} 个版本")
+                    }.joinToString(" · ")
+                    Card(
+                        Modifier.fillMaxWidth().clickable { openBackupVersion(group.groupKey) },
+                        insideMargin = PaddingValues(14.dp),
+                        cornerRadius = 18.dp,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            ApplicationIcon(model, group.packageName, group.displayName, 40.dp, apkPath = group.iconApkPath)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                AppText(group.displayName, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                                AppText(
+                                    group.packageName.ifBlank { latest.fileName },
+                                    size = 11.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        AppText(
+                            "最新：${latest.versionLabel.ifBlank { latest.fileName }} · ${fmtBytes(latest.size, locale)}",
+                            size = 12.sp,
+                            maxLines = 2,
+                        )
+                        if (sourceSummary.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            AppText(sourceSummary, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                        }
+                        if (latestDl?.status == "下载失败" && latestDl.error.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            AppText(latestDl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("版本详情", { openBackupVersion(group.groupKey) }, Modifier.weight(1f), primary = false, compact = true)
+                            if (latest.localApk != null) {
+                                ActionButton("安装", { model.installLocalApk(latest.localApk.path) }, Modifier.weight(1f), compact = true)
+                            } else if (latestRemote != null) {
+                                if (!latestDl?.savedPath.isNullOrBlank()) {
+                                    ActionButton("安装", { model.installLocalApk(latestDl!!.savedPath) }, Modifier.weight(1f), compact = true)
+                                } else {
+                                    val btnLabel = when {
+                                        latestDl?.active == true -> if (latestDl.total > 0) "${(latestDl.done * 100 / latestDl.total)}%" else "下载中"
+                                        latestDl?.status == "已下载" -> "重新下载"
+                                        else -> "下载"
+                                    }
+                                    ActionButton(btnLabel, { model.downloadArchivedFile(latestRemote) }, Modifier.weight(1f), compact = true, primary = !(latestDl?.active == true))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!archivedState.loading && backupGroups.isEmpty()) {
+                item { UiCard { AppText("文件备份中暂无 APK 安装包", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+            }
+        }
+    }
+}
+
+private data class BackupApkEntry(
+    val id: String,
+    val displayName: String,
+    val groupKey: String,
+    val packageName: String,
+    val versionLabel: String,
+    val versionCode: Long,
+    val size: Long,
+    val time: Long,
+    val fileName: String,
+    val iconApkPath: String,
+    val localApk: BackupApk? = null,
+    val remoteFile: ArchivedFile? = null,
+)
+
+private data class BackupApkGroup(
+    val groupKey: String,
+    val displayName: String,
+    val packageName: String,
+    val iconApkPath: String,
+    val items: List<BackupApkEntry>,
+)
+
+private val backupApkNameVersionRegex = Regex("""^(.+?)[\s_-]+([vV]?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9._+-]+|\s*\(\d+\))?)$""")
+private val backupApkParenVersionRegex = Regex("""^(.+?)\s*\(([vV]?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9._+-]+)?)\)$""")
+private val backupApkAttachedVRegex = Regex("""^(.+?)([vV]\d+\.\d+(?:\.\d+)*(?:[._-][A-Za-z0-9._+-]+)?)$""")
+private val backupApkPureVersionRegex = Regex("""^[vV]?\d+(?:\.\d+)*(?:[._-][A-Za-z0-9._+-]+|\s*\(\d+\))?$""")
+private val backupApkDigitsRegex = Regex("""\d+""")
+
+private fun parseBackupApkName(fileName: String, relativePath: String = ""): Pair<String, String> {
+    val cleanFile = fileName.trim()
+    val stem = if (cleanFile.endsWith(".apk", ignoreCase = true)) cleanFile.dropLast(4).trim() else cleanFile
+    if (stem.isEmpty()) return "未命名安装包" to ""
+    for (regex in listOf(backupApkNameVersionRegex, backupApkParenVersionRegex, backupApkAttachedVRegex)) {
+        val matched = regex.matchEntire(stem)
+        if (matched != null) {
+            val base = matched.groupValues[1].trim(' ', '_', '-', '.')
+            val version = matched.groupValues[2].trim()
+            if (base.isNotBlank()) return base to version
+        }
+    }
+    if (backupApkPureVersionRegex.matches(stem)) {
+        val parent = relativePath.trim().trim('/').substringBeforeLast('/', "").substringAfterLast('/').trim()
+        if (parent.isNotBlank()) return parent to stem
+    }
+    return stem to ""
+}
+
+private fun compareBackupVersionsDesc(a: String, b: String): Int {
+    val numsA = backupApkDigitsRegex.findAll(a).mapNotNull { it.value.toLongOrNull() }.toList()
+    val numsB = backupApkDigitsRegex.findAll(b).mapNotNull { it.value.toLongOrNull() }.toList()
+    if (numsA.isEmpty() && numsB.isEmpty()) return 0
+    val count = maxOf(numsA.size, numsB.size)
+    for (i in 0 until count) {
+        val va = numsA.getOrElse(i) { 0L }
+        val vb = numsB.getOrElse(i) { 0L }
+        if (va != vb) return vb.compareTo(va)
+    }
+    return 0
+}
+
+private fun buildBackupApkGroups(
+    backupApks: List<BackupApk>,
+    remoteBackupApks: List<ArchivedFile>,
+    installed: List<InstalledApp>,
+    fileDownloads: Map<String, FileDownloadState>,
+): List<BackupApkGroup> {
+    val installedByKey = linkedMapOf<String, InstalledApp>()
+    for (app in installed) {
+        installedByKey.putIfAbsent(app.label.trim().lowercase(), app)
+        installedByKey.putIfAbsent(applicationFolderName(app.label).trim().lowercase(), app)
+        installedByKey.putIfAbsent(app.packageName.trim().lowercase(), app)
+    }
+    val localByFileName = linkedMapOf<String, BackupApk>()
+    for (apk in backupApks) {
+        localByFileName.putIfAbsent(File(apk.path).name.lowercase(), apk)
+    }
+    val entries = mutableListOf<BackupApkEntry>()
+    for (apk in backupApks) {
+        val fileName = File(apk.path).name
+        val parsed = parseBackupApkName(fileName)
+        val displayName = apk.label.trim().ifBlank { parsed.first }
+        val groupKey = displayName.trim().lowercase()
+        val modified = runCatching { File(apk.path).lastModified() }.getOrDefault(0L)
+        entries.add(
+            BackupApkEntry(
+                id = "local:${apk.path}",
+                displayName = displayName,
+                groupKey = groupKey,
+                packageName = apk.packageName,
+                versionLabel = versionLabel(apk.versionName, apk.versionCode),
+                versionCode = apk.versionCode,
+                size = apk.size,
+                time = modified,
+                fileName = fileName,
+                iconApkPath = apk.path,
+                localApk = apk,
+            ),
+        )
+    }
+    for (file in remoteBackupApks) {
+        val rec = file.record
+        val rel = rec.relativePath.ifBlank { rec.originalName }
+        val fileName = rel.substringAfterLast('/')
+        val matchedLocal = localByFileName[fileName.lowercase()]
+        val (parsedName, parsedVersion) = parseBackupApkName(fileName, rel)
+        val displayName = matchedLocal?.label?.trim()?.takeIf { it.isNotBlank() } ?: parsedName.ifBlank { fileName.ifBlank { "未命名安装包" } }
+        val groupKey = displayName.trim().lowercase()
+        val matchedInstalled = installedByKey[groupKey] ?: installedByKey[applicationFolderName(displayName).trim().lowercase()]
+        val dlKey = rec.sha256 + "|" + rec.relativePath + "|" + rec.originalName
+        val savedPath = fileDownloads[dlKey]?.savedPath.orEmpty()
+        entries.add(
+            BackupApkEntry(
+                id = "remote:${file.directory}|${rec.sha256}|${rec.relativePath}|${rec.archivedAt}",
+                displayName = displayName,
+                groupKey = groupKey,
+                packageName = matchedLocal?.packageName ?: matchedInstalled?.packageName.orEmpty(),
+                versionLabel = matchedLocal?.let { versionLabel(it.versionName, it.versionCode) } ?: parsedVersion,
+                versionCode = matchedLocal?.versionCode ?: 0L,
+                size = rec.size,
+                time = rec.archivedAt,
+                fileName = fileName.ifBlank { "未命名安装包" },
+                iconApkPath = savedPath.ifBlank { matchedLocal?.path.orEmpty() },
+                remoteFile = file,
+            ),
+        )
+    }
+    return entries.groupBy { it.groupKey }.map { (key, list) ->
+        val sorted = list.sortedWith { a, b ->
+            when {
+                a.versionCode > 0 && b.versionCode > 0 && a.versionCode != b.versionCode -> b.versionCode.compareTo(a.versionCode)
+                else -> {
+                    val verCmp = compareBackupVersionsDesc(a.versionLabel, b.versionLabel)
+                    if (verCmp != 0) verCmp else b.time.compareTo(a.time)
+                }
+            }
+        }
+        val bestName = sorted.firstOrNull { it.localApk != null }?.displayName ?: sorted.first().displayName
+        val pkg = sorted.firstOrNull { it.packageName.isNotBlank() }?.packageName.orEmpty()
+        val iconPath = sorted.firstOrNull { it.iconApkPath.isNotBlank() }?.iconApkPath.orEmpty()
+        BackupApkGroup(
+            groupKey = key,
+            displayName = bestName,
+            packageName = pkg,
+            iconApkPath = iconPath,
+            items = sorted,
+        )
+    }.sortedBy { it.displayName.lowercase() }
+}
+
+@Composable
+private fun BackupApkVersionDetails(model: SyncViewModel, groupKey: String) {
+    val locale = LocalConfiguration.current.locales[0]
+    val backupApks by model.backupApks.collectAsStateWithLifecycle()
+    val archivedState by model.archivedFiles.collectAsStateWithLifecycle()
+    val installed by model.installedApps.collectAsStateWithLifecycle()
+    val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val remoteBackupApks = remember(archivedState.files) {
+        archivedState.files.filter { f ->
+            val rel = f.record.relativePath.ifBlank { f.record.originalName }
+            rel.endsWith(".apk", ignoreCase = true)
+        }
+    }
+    val group = remember(backupApks, remoteBackupApks, installed, fileDownloads, groupKey) {
+        buildBackupApkGroups(backupApks, remoteBackupApks, installed, fileDownloads).firstOrNull { it.groupKey == groupKey }
+    }
+    LaunchedEffect(Unit) {
+        model.loadInstalledApps(force = false)
+        model.scanBackupApks(force = false)
+        model.showCachedArchivedFiles()
+        if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = false, silent = true)
+    }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            Modifier.widthIn(max = 680.dp).fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (group == null) {
+                item {
+                    UiCard {
+                        AppText(
+                            if (archivedState.loading) "正在读取备份文件中的版本…" else "未找到此备份软件，请返回列表刷新",
+                            size = 13.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                }
+            } else {
+                val localCount = group.items.count { it.localApk != null }
+                val remoteCount = group.items.count { it.remoteFile != null }
+                item {
+                    UiCard {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            ApplicationIcon(model, group.packageName, group.displayName, 44.dp, apkPath = group.iconApkPath)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                AppText(group.displayName, size = 16.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                                if (group.packageName.isNotBlank()) {
+                                    AppText(group.packageName, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                                }
+                                AppText(
+                                    "共 ${group.items.size} 个版本 · 本地 $localCount 个 · 远端 $remoteCount 个",
+                                    size = 12.sp,
+                                    color = MiuixTheme.colorScheme.primary,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
+                }
+                item { SectionLabel("全部版本（${group.items.size}）") }
+                items(group.items, key = { it.id }) { entry ->
+                    val localApk = entry.localApk
+                    val remoteFile = entry.remoteFile
+                    val dl = remoteFile?.let { f ->
+                        fileDownloads[f.record.sha256 + "|" + f.record.relativePath + "|" + f.record.originalName]
+                    }
+                    UiCard {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ApplicationIcon(
+                                model,
+                                entry.packageName.ifBlank { group.packageName },
+                                group.displayName,
+                                36.dp,
+                                apkPath = entry.iconApkPath.ifBlank { group.iconApkPath },
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                AppText(entry.versionLabel.ifBlank { entry.fileName }, weight = FontWeight.SemiBold, maxLines = 2)
+                                AppText(
+                                    if (localApk != null) "本地文件备份" else "远端文件备份",
+                                    size = 11.sp,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        BackupDetailRow("安装包文件", entry.fileName)
+                        BackupDetailRow("文件大小", fmtBytes(entry.size, locale))
+                        if (localApk != null) {
+                            BackupDetailRow("软件包名", localApk.packageName)
+                            BackupDetailRow("版本信息", versionLabel(localApk.versionName, localApk.versionCode))
+                            BackupDetailRow("来源规则", localApk.ruleName)
+                            Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton("安装", { model.installLocalApk(localApk.path) }, Modifier.weight(1f), compact = true, primary = false)
+                                ActionButton("上传到软件目录", { model.uploadBackupApk(localApk) }, Modifier.weight(1f), compact = true)
+                            }
+                        } else if (remoteFile != null) {
+                            val rec = remoteFile.record
+                            val deviceLabel = rec.deviceName.ifBlank { if (rec.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                            BackupDetailRow("来源设备", deviceLabel)
+                            BackupDetailRow("归档时间", formatTime(rec.archivedAt, locale))
+                            BackupDetailRow("备份目录", remoteFile.directory)
+                            BackupDetailRow("SHA-256", rec.sha256)
+                            if (dl?.status == "下载失败" && dl.error.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                AppText(dl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val btnLabel = when {
+                                    dl?.active == true -> if (dl.total > 0) "${(dl.done * 100 / dl.total)}%" else "下载中"
+                                    dl?.status == "已下载" -> "重新下载"
+                                    else -> "下载此版本"
+                                }
+                                ActionButton(btnLabel, { model.downloadArchivedFile(remoteFile) }, Modifier.weight(1f), compact = true, primary = !(dl?.active == true))
+                                if (!dl?.savedPath.isNullOrBlank()) {
+                                    ActionButton("安装", { model.installLocalApk(dl!!.savedPath) }, Modifier.weight(1f), compact = true, primary = false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupDetailRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        AppText(label, Modifier.width(80.dp), size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        AppText(value, Modifier.weight(1f), size = 12.sp, maxLines = 4)
+    }
+}
+
+@Composable
+private fun BackupPage(rules: List<BackupRule>, add: () -> Unit, edit: (BackupRule) -> Unit) {
+    PageColumn {
+        if (rules.isEmpty()) EmptyCard("添加备份目录", "选择软件的备份输出目录，自动归档与去重。", Icons.Outlined.Folder, "选择备份目录", add)
+        else {
+            SectionLabel("${rules.size} 个备份规则")
+            rules.forEach { rule -> Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp, onClick = { edit(rule) }) {
+                AppText(rule.name, weight = FontWeight.SemiBold)
+                Spacer(Modifier.height(5.dp))
+                AppText(rule.remotePath, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                Spacer(Modifier.height(8.dp))
+                AppText("${if (rule.enabled) "启用" else "暂停"} · ${if (rule.deleteAfterVerify) "校验后清理" else "保留本地"}", size = 12.sp, color = MiuixTheme.colorScheme.primary)
+            } }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab: (String) -> Unit) {
+    val transfers by model.transfers.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
+    val apkDownloads by model.apkDownloads.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
+    val downloadRecords = remember(transfers) { transfers.filter { it.direction == "download" } }
+    val uploadRecords = remember(transfers) { transfers.filter { it.direction == "upload" } }
+    val activeDownloads = remember(apkDownloads) { apkDownloads.values.filter { it.active } }
+    val activeUploads = listOfNotNull(
+        appsTransfer.takeIf { it.active && !it.manualDownload },
+        backupsTransfer.takeIf { it.active },
+    )
+    val recordMsg by model.recordsMessage.collectAsStateWithLifecycle()
+    val recordTab = recordsTab
+    var showCompleted by rememberSaveable { mutableStateOf(false) }
+    var selectedDownloadIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val validSelectedIds = remember(selectedDownloadIds, downloadRecords) {
+        val available = downloadRecords.map { it.id }.toSet()
+        selectedDownloadIds.filterTo(LinkedHashSet()) { it in available }
+    }
+    val selectionMode = recordTab == "download" && showCompleted && validSelectedIds.isNotEmpty()
+    fun toggleDownload(id: Long) {
+        selectedDownloadIds = if (id in validSelectedIds) validSelectedIds - id else validSelectedIds + id
+    }
+    BackHandler(enabled = selectionMode) { selectedDownloadIds = emptySet() }
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (recordMsg.isNotBlank()) item {
+            UiCard(padding = PaddingValues(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AppText(recordMsg, Modifier.weight(1f), size = 12.sp, color = MiuixTheme.colorScheme.primary, maxLines = 3)
+                    IconButton(onClick = model::dismissRecordsMessage) { Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(18.dp)) }
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("下载 (${downloadRecords.size})", { selectedDownloadIds = emptySet(); onRecordsTab("download") }, Modifier.weight(1f), primary = recordTab == "download")
+                ActionButton("上传 (${uploadRecords.size})", { selectedDownloadIds = emptySet(); onRecordsTab("upload") }, Modifier.weight(1f), primary = recordTab == "upload")
+            }
+        }
+        val completedRecords = if (recordTab == "download") downloadRecords else uploadRecords
+        if (recordTab == "download") {
+            item { SectionLabel("下载任务（${activeDownloads.size}）") }
+            if (activeDownloads.isEmpty()) item { UiCard { AppText("无进行中的下载任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+            else items(activeDownloads, key = { it.packageName }) { d -> ActiveDownloadCard(d, locale) { model.cancelApkDownload(d.packageName) } }
+        } else {
+            item { SectionLabel("上传任务（${activeUploads.size}）") }
+            if (activeUploads.isEmpty()) item { UiCard { AppText("无进行中的上传任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+            else items(activeUploads, key = { it.scope.name }) { task ->
+                TransferCard(
+                    task,
+                    cancel = if (task.scope == SyncScope.BACKUPS) model::cancelBackupsSync else model::cancelAppsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
+        }
+        item {
+            Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp, onClick = {
+                showCompleted = !showCompleted
+                if (!showCompleted) selectedDownloadIds = emptySet()
+            }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AppText("已完成记录（${completedRecords.size}）", Modifier.weight(1f), weight = FontWeight.Medium, maxLines = 1)
+                    AppText(if (showCompleted) "收起 ▲" else "展开 ▼", size = 12.sp, color = MiuixTheme.colorScheme.primary)
+                }
+            }
+        }
+        if (showCompleted) {
+            if (selectionMode) {
+                val chosen = downloadRecords.filter { it.id in validSelectedIds }
+                val allSelected = downloadRecords.isNotEmpty() && validSelectedIds.size >= downloadRecords.size
+                item {
+                    UiCard(padding = PaddingValues(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AppText("已选 ${chosen.size} 条下载记录", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                            ActionButton(if (allSelected) "取消全选" else "全选", {
+                                selectedDownloadIds = if (allSelected) emptySet() else downloadRecords.map { it.id }.toSet()
+                            }, compact = true, primary = false)
+                            ActionButton("取消", { selectedDownloadIds = emptySet() }, compact = true, primary = false)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("仅删记录", {
+                                model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
+                                selectedDownloadIds = emptySet()
+                            }, Modifier.weight(1f).height(40.dp), compact = true, primary = false)
+                            ActionButton("删除记录和文件", {
+                                android.app.AlertDialog.Builder(context)
+                                    .setTitle("删除下载记录和本地文件")
+                                    .setMessage("将删除选中的 ${chosen.size} 条下载记录，并同时删除对应的本地已下载文件（若仍存在）。此操作不可撤销，确定继续？")
+                                    .setPositiveButton("确定删除") { _, _ ->
+                                        model.deleteDownloadRecords(chosen, deleteLocalFiles = true)
+                                        selectedDownloadIds = emptySet()
+                                    }
+                                    .setNegativeButton("取消", null)
+                                    .show()
+                            }, Modifier.weight(1f).height(40.dp), compact = true)
+                        }
+                    }
+                }
+            }
+            if (completedRecords.isEmpty()) item { UiCard { AppText("暂无记录", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+            else if (recordTab == "download") items(downloadRecords, key = { it.id }) { record ->
+                TransferRow(
+                    model = model,
+                    t = record,
+                    locale = locale,
+                    onClick = { if (selectionMode) toggleDownload(record.id) else model.installFromRecord(record) },
+                    onLongClick = { toggleDownload(record.id) },
+                    selectionMode = selectionMode,
+                    selected = record.id in validSelectedIds,
+                )
+            }
+            else items(uploadRecords, key = { it.id }) { record -> TransferRow(model, record, locale, {}, { model.syncNow() }) }
+            if (!selectionMode) {
+                item {
+                    Spacer(Modifier.height(2.dp))
+                    ActionButton("清空记录", model::clearTransfers, Modifier.fillMaxWidth(), primary = false, enabled = transfers.isNotEmpty())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveDownloadCard(d: ApkDownloadState, locale: java.util.Locale, cancel: () -> Unit) {
+    UiCard(padding = PaddingValues(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppText(d.fileName.ifBlank { d.packageName }, Modifier.weight(1f), size = 13.sp, weight = FontWeight.Medium, maxLines = 2)
+            AppText(if (d.progressTotal > 0) "下载中" else "等待中", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+        if (d.status.isNotBlank()) AppText(d.status, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+        Spacer(Modifier.height(8.dp))
+        val fraction = if (d.progressTotal > 0) (d.progressDone.toFloat() / d.progressTotal).coerceIn(0f, 1f) else null
+        Box(Modifier.fillMaxWidth().height(5.dp).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
+            if (fraction != null) Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
+        }
+        Spacer(Modifier.height(7.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppText("${fmtBytes(d.progressDone, locale)} / ${if (d.progressTotal > 0) fmtBytes(d.progressTotal, locale) else "大小未知"}",
+                Modifier.weight(1f), size = 11.sp, maxLines = 2)
+            AppText(fraction?.let { "${(it * 100).toInt()}%" } ?: "传输中", size = 11.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        ActionButton("取消下载", cancel, Modifier.fillMaxWidth(), primary = false)
+    }
+}
+
+private fun fmtBytes(bytes: Long, locale: java.util.Locale): String {
+    val units = arrayOf("B", "KB", "MB", "GB")
+    var amount = bytes.toDouble(); var index = 0
+    while (amount >= 1024 && index < units.lastIndex) { amount /= 1024; index++ }
+    return if (index == 0) "$bytes B" else String.format(locale, "%.1f", amount) + " " + units[index]
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TransferRow(
+    model: SyncViewModel,
+    t: TransferRecord,
+    locale: java.util.Locale,
+    onClick: () -> Unit,
+    onRetry: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+) {
+    val modifier = if (onLongClick != null) {
+        Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        Modifier.fillMaxWidth().clickable(onClick = onClick)
+    }
+    Card(modifier, insideMargin = PaddingValues(14.dp), cornerRadius = 16.dp) {
+        if (selectionMode) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(
+                    if (selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                    null,
+                    Modifier.size(20.dp),
+                    tint = MiuixTheme.colorScheme.primary,
+                )
+                AppText(if (selected) "已选择" else "点击选择", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            val localApkPath = remember(t.detail, t.name) {
+                if (!t.name.endsWith(".apk", ignoreCase = true) || t.detail.isBlank()) ""
+                else if (t.detail.startsWith("/")) t.detail
+                else runCatching { Uri.parse(t.detail) }.getOrNull()?.takeIf { it.scheme == "file" }?.path.orEmpty()
+            }
+            if (t.packageName.isNotBlank() || localApkPath.isNotBlank()) {
+                ApplicationIcon(model, t.packageName, t.name.ifBlank { t.packageName }, 28.dp, apkPath = localApkPath)
+            } else {
+                val icon = when {
+                    t.name.endsWith(".apk", ignoreCase = true) -> Icons.Outlined.InsertDriveFile
+                    t.direction == "upload" -> Icons.Outlined.CloudUpload
+                    else -> Icons.Outlined.CloudDownload
+                }
+                Icon(icon, null, Modifier.size(24.dp),
+                    tint = if (t.status == "failed") Color(0xFFD95454) else MiuixTheme.colorScheme.primary)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                AppText(t.name.ifBlank { t.packageName }, weight = FontWeight.Medium, maxLines = 2)
+                val meta = listOfNotNull(
+                    t.versionName.takeIf { it.isNotBlank() },
+                    if (t.size > 0) fmtBytes(t.size, locale) else null,
+                    SimpleDateFormat("MM-dd HH:mm", locale).format(Date(t.time)),
+                    if (t.status == "failed") "失败" else "成功",
+                ).joinToString(" · ")
+                AppText(meta, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+            }
+            if (!selectionMode && t.status == "failed" && onRetry != null) {
+                ActionButton("重试", onRetry, compact = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeployGuidePage() {
+    val context = LocalContext.current
+    val sub = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    PageColumn {
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("OpenList 官方 GitHub", "OpenListTeam/OpenList", Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/OpenListTeam/OpenList"))) }
+            }
+            GroupDivider()
+            MenuRow("Termux GitHub", "termux/termux-app", Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/termux/termux-app"))) }
+            }
+        }
+        SectionLabel("Termux 无 root 部署步骤")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AppText("1) 安装 Termux：从 F-Droid 或 GitHub Releases 安装（无需 root）。", size = 12.sp, color = sub)
+                AppText("2) 更新并装依赖：pkg update && pkg install -y curl tar", size = 12.sp, color = sub)
+                AppText("3) 下载 OpenList（arm64）并解压：\ncurl -L -o openlist.tar.gz \"https://github.com/OpenListTeam/OpenList/releases/latest/download/openlist-linux-arm64.tar.gz\"\n&& tar -xzf openlist.tar.gz && chmod +x openlist\n（文件名以 Releases 实际为准）", size = 12.sp, color = sub)
+                AppText("4) 启动：./openlist server\n默认监听 127.0.0.1:5244；网页端 http://127.0.0.1:5244 ，WebDAV 为 /dav/ 。首次运行会输出管理员账号/密码。", size = 12.sp, color = sub)
+                AppText("5) 需要改密码：./openlist admin set 新密码（用户名默认 admin）。", size = 12.sp, color = sub)
+                AppText("6) 回到本页：WebDAV 地址填 http://127.0.0.1:5244/dav/ ，用户名/密码用 OpenList 管理员；并开启「允许 HTTP」。", size = 12.sp, color = sub)
+                AppText("7) 保活：让 Termux 在前台运行即可，无需 root；如系统清理后台，可重新打开 Termux 再启动。", size = 12.sp, color = sub)
+                AppText("提示：仅监听本机最安全；若要局域网访问，再自行调整监听地址并注意账号安全。", size = 12.sp, color = sub)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
+    val state by model.privateData.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val installed by model.installedApps.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
+    val localApp = installed.firstOrNull { it.packageName == rule.packageName }
+    val remotePath = remember(rule, settings.softwareUploadPath, localApp) {
+        val label = localApp?.label?.ifBlank { null } ?: rule.applicationName.ifBlank { rule.name }
+        remoteChildPath(appUploadPath(rule.copy(applicationName = label), settings.softwareUploadPath), PRIVATE_DATA_DIR)
+    }
+    LaunchedEffect(rule.id, rule.remotePath) {
+        model.loadInstalledApps(force = false)
+        model.loadPrivateDataBackups(rule, force = true)
+    }
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            UiCard {
+                ApplicationIdentity(model, rule.packageName, rule.name)
+                Spacer(Modifier.height(10.dp))
+                AppText("远端私有目录：$remotePath", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                if (localApp != null) {
+                    Spacer(Modifier.height(4.dp))
+                    AppText("本机当前版本：${versionLabel(localApp.versionName, localApp.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+                Spacer(Modifier.height(6.dp))
+                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一 .tar.gz 上传，需 Root 权限；恢复前会先停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+                Spacer(Modifier.height(12.dp))
+                ActionButton(
+                    if (state.busy) "处理中…" else "立即备份并上传全部私有目录",
+                    { model.backupPrivateData(rule) },
+                    Modifier.fillMaxWidth(),
+                    enabled = !state.busy && localApp != null,
+                )
+            }
+        }
+        if (appsTransfer.active && !appsTransfer.manualDownload) {
+            item { TransferCard(appsTransfer) }
+        }
+        if (state.error.isNotBlank()) {
+            item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
+        }
+        if (state.loading) {
+            item { UiCard { AppText("正在读取远端私有目录备份…", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        }
+        if (state.loaded && state.backups.isEmpty() && !state.loading) {
+            item { UiCard { AppText("远端暂无此软件的私有目录备份文件。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        }
+        if (state.backups.isNotEmpty()) {
+            item { SectionLabel("远端私有目录文件（${state.backups.size}）") }
+            items(state.backups, key = { it.record.archivePath + "|" + it.record.sha256 }) { backup ->
+                val rec = backup.record
+                val deviceLabel = rec.deviceName.ifBlank { if (rec.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                UiCard(padding = PaddingValues(14.dp)) {
+                    AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
+                    Spacer(Modifier.height(6.dp))
+                    AppText("$deviceLabel · ${fmtBytes(rec.size, locale)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    if (rec.versionCode > 0 || rec.versionName.isNotBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        AppText("备份时版本：${versionLabel(rec.versionName, rec.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                    }
+                    if (rec.sections.isNotEmpty()) {
+                        Spacer(Modifier.height(3.dp))
+                        AppText("包含分区：${rec.sections.joinToString(" / ")}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    ActionButton(
+                        if (state.busy) "处理中…" else "下载并恢复",
+                        {
+                            val downgradeWarn = if (localApp != null && rec.versionCode > localApp.versionCode)
+                                "\n\n⚠️ 警告：该备份来自更高版本（${versionLabel(rec.versionName, rec.versionCode)}），而本机当前版本较低（${versionLabel(localApp.versionName, localApp.versionCode)}），直接恢复可能导致应用闪退，建议先下载安装最新 APK 再恢复。"
+                            else ""
+                            android.app.AlertDialog.Builder(context)
+                                .setTitle("恢复 ${rule.name} 私有目录")
+                                .setMessage("将下载并校验 ${rec.archiveName}，停止本机应用后覆盖其全部私有目录（${rec.sections.joinToString("/")}），并修正权限与 SELinux。$downgradeWarn\n\n确定继续？")
+                                .setPositiveButton("下载并恢复") { _, _ -> model.restorePrivateData(rule, backup) }
+                                .setNegativeButton("取消", null)
+                                .show()
+                        },
+                        Modifier.fillMaxWidth(),
+                        compact = true,
+                        enabled = !state.busy && localApp != null,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentTasksPage(logs: List<TaskLog>, openRun: (Long) -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    val summaries = logs.filter { it.stage == "本轮汇总" }.take(30)
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (summaries.isEmpty()) item {
+            UiCard { AppText("暂无任务记录，执行一次「立即检查」后显示。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) }
+        }
+        items(summaries, key = { it.id }) { s ->
+            Card(Modifier.fillMaxWidth().clickable { openRun(s.runId) }, insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
+                if (s.ruleName.isNotBlank()) {
+                    AppText(s.ruleName, size = 13.sp, weight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                }
+                AppText(s.message, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 5)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AppText(SimpleDateFormat("MM-dd HH:mm", locale).format(Date(s.time)), Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("查看详情 ›", size = 12.sp, color = MiuixTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskLogsPage(logs: List<TaskLog>) {
+    val locale = LocalConfiguration.current.locales[0]
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (logs.isEmpty()) item { UiCard { AppText("暂无任务记录", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        items(logs, key = { it.id }) { log ->
+            UiCard(padding = PaddingValues(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        AppText(listOf(log.ruleName, log.stage).filter(String::isNotBlank).joinToString(" · "), size = 13.sp,
+                            weight = FontWeight.Medium, color = if (log.level == "error") Color(0xFFD95454) else MiuixTheme.colorScheme.onSurface, maxLines = 2)
+                        if (log.message.isNotBlank()) AppText(log.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+                    }
+                    AppText(SimpleDateFormat("MM-dd HH:mm", locale).format(Date(log.time)), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, onManageRules: () -> Unit = {}, onEditRule: (BackupRule) -> Unit = {}, openTaskDetail: (Long) -> Unit = {}) {
+    val state by model.archivedFiles.collectAsStateWithLifecycle()
+    val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
+    val backupsSyncRunning by model.backupsSyncRunning.collectAsStateWithLifecycle()
+    val installed by model.installedApps.collectAsStateWithLifecycle()
+    val backupApks by model.backupApks.collectAsStateWithLifecycle()
+    val logs by model.logs.collectAsStateWithLifecycle()
+    val latestBackupTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "文件备份" } }
+    val entities by model.rules.collectAsStateWithLifecycle()
+    val ruleRoots = remember(entities, settings.fileUploadPath) {
+        entities.filter { it.kind == "backup" }.mapNotNull { runCatching { SyncJson.decodeFromString<BackupRule>(it.payload) }.getOrNull() }
+            .map { it to backupUploadPath(it, settings.fileUploadPath) }
+    }
+    val installedByKey = remember(installed) {
+        linkedMapOf<String, InstalledApp>().apply {
+            for (app in installed) {
+                putIfAbsent(app.label.trim().lowercase(), app)
+                putIfAbsent(applicationFolderName(app.label).trim().lowercase(), app)
+                putIfAbsent(app.packageName.trim().lowercase(), app)
+            }
+        }
+    }
+    val localApkByFileName = remember(backupApks) {
+        linkedMapOf<String, BackupApk>().apply {
+            for (apk in backupApks) putIfAbsent(File(apk.path).name.lowercase(), apk)
+        }
+    }
+    val localApkByGroupKey = remember(backupApks) {
+        linkedMapOf<String, BackupApk>().apply {
+            for (apk in backupApks) {
+                val label = apk.label.trim().ifBlank { parseBackupApkName(File(apk.path).name).first }
+                putIfAbsent(label.trim().lowercase(), apk)
+                putIfAbsent(applicationFolderName(label).trim().lowercase(), apk)
+            }
+        }
+    }
+    var selectedRuleId by rememberSaveable { mutableStateOf("") }
+    val activeRule = ruleRoots.firstOrNull { it.first.id == selectedRuleId } ?: ruleRoots.firstOrNull()
+    val baseFiles = if (activeRule != null) {
+        val targetDir = runCatching { normalizeRemoteDirectory(activeRule.second) }.getOrDefault(activeRule.second)
+        val matched = state.files.filter { runCatching { normalizeRemoteDirectory(it.directory) }.getOrDefault(it.directory) == targetDir }
+        if (matched.isNotEmpty() || selectedRuleId.isNotBlank()) matched else state.files
+    } else state.files
+    val locale = LocalConfiguration.current.locales[0]
+    var folder by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(settings.baseUrl, settings.fileUploadPath) {
+        model.loadInstalledApps(force = false)
+        model.scanBackupApks(force = false)
+        model.showCachedArchivedFiles()
+        if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = false, silent = true)
+    }
+    fun relOf(f: ArchivedFile): String = f.record.relativePath.ifBlank { f.record.originalName }
+    fun dirOf(rel: String): String = rel.substringBeforeLast('/', "")
+    fun nameOf(rel: String): String = rel.substringAfterLast('/')
+    fun fkey(f: ArchivedFile): String = "F::" + f.directory + "|" + f.record.relativePath + "|" + f.record.sha256 + "|" + f.record.archivedAt
+    fun folderKey(name: String): String = "DIR::" + name
+    fun folderFull(name: String): String = if (folder.isBlank()) name else folder + "/" + name
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val selectionMode = selected.isNotEmpty()
+    fun toggle(k: String) { selected = if (k in selected) selected - k else selected + k }
+    BackHandler(enabled = selectionMode) { selected = emptySet() }
+    val prefix = if (folder.isBlank()) "" else folder + "/"
+    val filesHere = baseFiles.filter { dirOf(relOf(it)) == folder }
+    val subFolders = baseFiles.mapNotNull { f ->
+        val d = dirOf(relOf(f))
+        when {
+            d.isBlank() -> null
+            folder.isBlank() -> d.substringBefore('/').ifBlank { null }
+            d.startsWith(prefix) -> d.removePrefix(prefix).substringBefore('/').ifBlank { null }
+            else -> null
+        }
+    }.distinct().sorted()
+    val allKeys = subFolders.map { folderKey(it) }.toSet() + filesHere.map { fkey(it) }.toSet()
+    fun selectedFileList(): List<ArchivedFile> {
+        val direct = filesHere.filter { fkey(it) in selected }
+        val inFolders = selected.filter { it.startsWith("DIR::") }.map { it.removePrefix("DIR::") }
+            .flatMap { name -> val full = folderFull(name); baseFiles.filter { relOf(it).startsWith(full + "/") } }
+        return (direct + inFolders).distinctBy { fkey(it) }
+    }
+    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (backupsTransfer.active) {
+            item { TransferCard(backupsTransfer, cancel = model::cancelBackupsSync, cancelLabel = "取消检查") }
+        } else if (backupsSyncRunning) {
+            item {
+                TransferCard(
+                    SyncTransferState(active = true, ruleName = "文件备份", stage = "等待开始", scope = SyncScope.BACKUPS),
+                    cancel = model::cancelBackupsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
+        } else if (latestBackupTask != null) {
+            item {
+                Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestBackupTask.runId) },
+                    insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("最近文件备份检查", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                        AppText("${formatTime(latestBackupTask.time, locale)} · 详情 ›", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    AppText(latestBackupTask.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ruleRoots.forEach { (rule, _) ->
+                    val on = activeRule?.first?.id == rule.id
+                    Box(Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(if (on) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.surfaceContainerHigh)
+                        .combinedClickable(
+                            onClick = { selectedRuleId = rule.id; folder = "" },
+                            onLongClick = { onEditRule(rule) })
+                        .padding(horizontal = 14.dp, vertical = 8.dp)) {
+                        AppText(rule.name.ifBlank { "未命名规则" }, size = 12.sp,
+                            color = if (on) Color.White else MiuixTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+        }
+        if (selectionMode) {
+            item {
+                UiCard(padding = PaddingValues(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AppText("已选 ${selected.size}", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                        val allSel = allKeys.isNotEmpty() && selected.containsAll(allKeys)
+                        ActionButton(if (allSel) "取消全选" else "全选", {
+                            selected = if (allSel) emptySet() else allKeys
+                        }, compact = true, primary = false)
+                        ActionButton("下载选中(${selected.size})", {
+                            val sel = selectedFileList()
+                            selected = emptySet(); model.downloadSelectedFiles(sel)
+                        }, compact = true)
+                    }
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppText(
+                    if (state.loading) "正在读取远端备份文件…"
+                    else "共 ${baseFiles.size} 个文件 · ${folder.ifBlank { "根目录" }}",
+                    Modifier.weight(1f), size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                ActionButton("刷新", { model.loadArchivedFiles(force = true) }, primary = false, enabled = !state.loading)
+            }
+        }
+        if (folder.isNotBlank()) item {
+            Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp,
+                onClick = { folder = folder.substringBeforeLast('/', "") }) {
+                AppText("⬆ 返回上级", weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary)
+            }
+        }
+        if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
+        items(subFolders, key = { "folder:" + folder + "/" + it }) { name ->
+            val dk = folderKey(name)
+            Card(Modifier.fillMaxWidth().combinedClickable(
+                onClick = { if (selectionMode) toggle(dk) else folder = folderFull(name) },
+                onLongClick = { selected = selected + dk }),
+                insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
+                if (selectionMode) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(if (dk in selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked, null,
+                            Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
+                        AppText(if (dk in selected) "已选择文件夹" else "点击选择文件夹", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(Icons.Outlined.Folder, null, Modifier.size(24.dp), tint = MiuixTheme.colorScheme.primary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        AppText(name, weight = FontWeight.Medium, maxLines = 2)
+                        AppText("文件夹", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
+                }
+            }
+        }
+        items(filesHere, key = { it.directory + "|" + it.record.relativePath + "|" + it.record.sha256 + "|" + it.record.archivedAt }) { f ->
+            val rel = relOf(f)
+            val key = f.record.sha256 + "|" + f.record.relativePath + "|" + f.record.originalName
+            val fk = fkey(f)
+            val dl = fileDownloads[key]
+            UiCard(Modifier.fillMaxWidth().combinedClickable(
+                onClick = { if (selectionMode) toggle(fk) },
+                onLongClick = { selected = selected + fk }), padding = PaddingValues(14.dp)) {
+                if (selectionMode) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(if (fk in selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked, null,
+                            Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
+                        AppText(if (fk in selected) "已选择" else "点击选择", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val fileName = nameOf(rel)
+                    if (fileName.endsWith(".apk", ignoreCase = true)) {
+                        val (parsedName, _) = parseBackupApkName(fileName, rel)
+                        val parsedKey = parsedName.trim().lowercase()
+                        val matchedLocal = localApkByFileName[fileName.lowercase()]
+                            ?: localApkByGroupKey[parsedKey]
+                            ?: localApkByGroupKey[applicationFolderName(parsedName).trim().lowercase()]
+                        val displayName = matchedLocal?.label?.trim()?.takeIf { it.isNotBlank() } ?: parsedName.ifBlank { fileName }
+                        val keyName = displayName.trim().lowercase()
+                        val matchedInstalled = installedByKey[keyName] ?: installedByKey[applicationFolderName(displayName).trim().lowercase()]
+                        val pkg = matchedLocal?.packageName ?: matchedInstalled?.packageName.orEmpty()
+                        val apkPath = dl?.savedPath?.takeIf { it.isNotBlank() } ?: matchedLocal?.path.orEmpty()
+                        ApplicationIcon(model, pkg, displayName, 36.dp, apkPath = apkPath)
+                    } else {
+                        Icon(Icons.Outlined.InsertDriveFile, null, Modifier.size(24.dp), tint = MiuixTheme.colorScheme.primary)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        AppText(nameOf(rel).ifBlank { "未命名文件" }, weight = FontWeight.Medium, maxLines = 2)
+                        val deviceLabel = f.record.deviceName.ifBlank { if (f.record.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                        val line1 = listOfNotNull(
+                            if (f.record.size > 0) fmtBytes(f.record.size, locale) else null,
+                            deviceLabel,
+                        ).joinToString(" · ")
+                        AppText(line1, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                        AppText(SimpleDateFormat("yyyy-MM-dd HH:mm", locale).format(Date(f.record.archivedAt)), size = 12.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                        if (dl?.status == "下载失败" && dl.error.isNotBlank()) AppText(dl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
+                    }
+                    val label = when {
+                        dl?.active == true -> if (dl.total > 0) "${(dl.done * 100 / dl.total)}%" else "下载中"
+                        dl?.status == "已下载" -> "已下载"
+                        else -> "下载"
+                    }
+                    ActionButton(label, { model.downloadArchivedFile(f) }, compact = true, primary = !(dl?.active == true))
+                }
+            }
+        }
+        if (!state.loading && state.error.isBlank() && filesHere.isEmpty() && subFolders.isEmpty()) {
+            item { UiCard { AppText(if (folder.isBlank()) "暂无已备份文件" else "此文件夹为空", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        }
+    }
+}
+
+@Composable
+private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
+    val initial = remember { model.defaultAppRule() ?: AppRule(id = "default", name = "", packageName = "", remotePath = "",
+        publish = true, subscribe = false, autoInstall = false, followUploadPath = true) }
+    var publish by rememberSaveable { mutableStateOf(initial.publish) }
+    var subscribe by rememberSaveable { mutableStateOf(initial.subscribe) }
+    var install by rememberSaveable { mutableStateOf(initial.autoInstall) }
+    var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
+    var follow by rememberSaveable { mutableStateOf(initial.followUploadPath) }
+    var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
+    var privateData by rememberSaveable { mutableStateOf(initial.backupPrivateData == true) }
+    val settings by model.settings.collectAsStateWithLifecycle()
+    var softwarePath by rememberSaveable(settings.softwareUploadPath) { mutableStateOf(settings.softwareUploadPath) }
+    var choosingDefaultDir by rememberSaveable { mutableStateOf(false) }
+    EditorLayout("保存默认规则", {
+        model.saveDefaultAppRule(initial.copy(publish = publish, subscribe = subscribe, autoInstall = install,
+            deleteExportAfterVerify = cleanup, followUploadPath = follow, enabled = enabled, backupPrivateData = privateData))
+        if (softwarePath != settings.softwareUploadPath) model.savePreferences(settings.copy(softwareUploadPath = softwarePath))
+        close()
+    }) {
+        UiCard {
+            AppText("说明", weight = FontWeight.Medium)
+            Spacer(Modifier.height(6.dp))
+            AppText("这里的选项是「添加软件」时使用的默认规则。在添加软件的列表里，右侧开关直接打开，就会按这里的默认规则立即创建软件规则；若想自定义，点该软件的图标/列表项进入原来的软件规则编辑页单独设置。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+        SectionLabel("默认上传目录")
+        UiCard {
+            UploadDirectoryField("默认软件上传目录", softwarePath, { softwarePath = it }, { choosingDefaultDir = true })
+            Spacer(Modifier.height(4.dp))
+            AppText("未单独设置远端目录的软件规则会使用此目录（与「OpenList 连接 → 软件上传目录」是同一项，改动两处同步）。单条规则可在规则编辑页覆盖。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+        }
+        SectionLabel("默认同步方式")
+        UiCard(padding = PaddingValues(0.dp)) {
+            ToggleRow("发布本机版本", publish, { publish = it })
+            GroupDivider()
+            ToggleRow("订阅远端更新", subscribe, { subscribe = it })
+            GroupDivider()
+            ToggleRow("自动静默安装更新", install, { install = it }, "开启后自动静默安装下载的安装包，需要 Root 权限；点击下载记录卡片可拉起系统安装器（无需 Root）", subscribe)
+            GroupDivider()
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录为 .tar.gz 上传，并在软件卡片右上角显示入口")
+        }
+        UiCard(padding = PaddingValues(0.dp)) {
+            ToggleRow("跟随配置上传目录", follow, { follow = it })
+            GroupDivider()
+            ToggleRow("启用规则", enabled, { enabled = it })
+            GroupDivider()
+            ToggleRow("校验后清理导出副本", cleanup, { cleanup = it }, "已安装软件不受影响")
+        }
+    }
+    if (choosingDefaultDir) RemoteDirectoryPicker(model, settings, "",
+        if (softwarePath.isBlank()) settings.softwareUploadPath else softwarePath,
+        "选择默认软件上传目录",
+        { path -> softwarePath = path; choosingDefaultDir = false }, { choosingDefaultDir = false })
+}
+
+@Composable
+private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit, openPrivateData: (AppRule) -> Unit = {}) {
+    val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
+    val defaultPrivateData = defaultAppRule?.backupPrivateData == true
+    var name by rememberSaveable { mutableStateOf(initial.name) }
+    var remote by rememberSaveable { mutableStateOf(initial.remotePath) }
+    var followPath by rememberSaveable { mutableStateOf(initial.followUploadPath) }
+    var publish by rememberSaveable { mutableStateOf(initial.publish) }
+    var subscribe by rememberSaveable { mutableStateOf(initial.subscribe) }
+    var install by rememberSaveable { mutableStateOf(initial.autoInstall) }
+    var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
+    var export by rememberSaveable { mutableStateOf(initial.exportTreeUri) }
+    var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
+    var privateData by rememberSaveable(initial.id, defaultPrivateData) { mutableStateOf(initial.effectiveBackupPrivateData(defaultAppRule)) }
+    var privateDataTouched by rememberSaveable(initial.id) { mutableStateOf(initial.backupPrivateData != null) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    var choosingRemote by rememberSaveable { mutableStateOf(false) }
+    val apps by model.installedApps.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val saved by model.rules.collectAsStateWithLifecycle()
+    val split = apps.firstOrNull { it.packageName == initial.packageName }?.isSplit == true
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) try {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            export = uri.toString()
+        } catch (_: Exception) { model.notify("目录授权失败，请选择可读写目录") }
+    }
+    val label = apps.firstOrNull { it.packageName == initial.packageName }?.label ?: initial.applicationName.ifBlank { initial.name }
+    val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
+    val privateDataValue: Boolean? = if (privateDataTouched || privateData != defaultPrivateData) privateData else null
+    EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish && !split,
+        subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
+        backupPrivateData = privateDataValue), close) }) {
+        UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
+        UiCard {
+            ToggleRow("跟随配置上传目录", followPath, { if (!it) remote = destination; followPath = it })
+            Spacer(Modifier.height(6.dp))
+            if (followPath) {
+                AppText("远端目录", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                AppText(destination, maxLines = 3)
+                AppText("跟随 OpenList 软件上传目录", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) { EditField("远端目录", remote, { remote = it.replace('\n', ' ') }, multiline = true) }
+                    IconButton(onClick = { choosingRemote = true }) { Icon(Icons.Outlined.Folder, "选择远端目录", Modifier.size(24.dp)) }
+                }
+                AppText("该规则将上传到此目录（不再跟随全局软件上传目录）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
+        }
+        SectionLabel("同步方式")
+        UiCard(padding = PaddingValues(0.dp)) {
+            ToggleRow("发布本机版本", publish && !split, { publish = it }, enabled = !split)
+            GroupDivider()
+            ToggleRow("订阅远端更新", subscribe, { subscribe = it })
+            GroupDivider()
+            ToggleRow("自动安装更新", install, { install = it }, "需要 Root 授权", subscribe)
+            GroupDivider()
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it; privateDataTouched = true },
+                "打包全部私有目录为 .tar.gz 上传到远端；开启后在软件卡片右上角可查看与恢复")
+        }
+        if (split) AppText("分包应用可订阅兼容的通用安装包。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow(if (advanced) "收起更多选项" else "更多选项", "名称、导出目录与本地清理", onClick = { advanced = !advanced })
+            if (advanced) {
+                GroupDivider()
+                Column(Modifier.padding(16.dp)) { EditField("规则名称", name, { name = it }) }
+                ToggleRow("启用规则", enabled, { enabled = it })
+                MenuRow("APK 导出目录", if (export.isBlank()) "默认（Download/MultiSync）" else folderLabel(export), Icons.Outlined.Folder) { picker.launch(null) }
+                ToggleRow("校验后清理导出副本", cleanup, { cleanup = it }, "已安装软件不受影响")
+            }
+        }
+        val savedRule = saved.firstOrNull { it.id == initial.id }?.let { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
+        if (privateData && savedRule != null) {
+            UiCard(padding = PaddingValues(0.dp)) {
+                MenuRow("远端私有目录文件", "查看、上传、下载并恢复此软件的私有目录备份", Icons.Outlined.Folder) { openPrivateData(savedRule) }
+            }
+        }
+        if (saved.any { it.id == initial.id }) ActionButton("移除此规则", { model.deleteRule(initial.id); close() }, Modifier.fillMaxWidth(), primary = false)
+    }
+    if (choosingRemote) RemoteDirectoryPicker(model, settings, "",
+        if (remote.isBlank()) settings.softwareUploadPath else remote,
+        "选择软件远端目录",
+        { path -> remote = path; choosingRemote = false }, { choosingRemote = false })
+}
+
+@Composable
+private fun BackupEditor(initial: BackupRule, model: SyncViewModel, close: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf(initial.name) }
+    var source by rememberSaveable { mutableStateOf(initial.sourceTreeUri) }
+    var remote by rememberSaveable { mutableStateOf(initial.remotePath) }
+    var followPath by rememberSaveable { mutableStateOf(initial.followUploadPath) }
+    var stable by rememberSaveable { mutableStateOf(initial.stableSeconds.toString()) }
+    var cleanup by rememberSaveable { mutableStateOf(initial.deleteAfterVerify) }
+    var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
+    var recursive by rememberSaveable { mutableStateOf(initial.recursive) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    var chooseDevice by rememberSaveable { mutableStateOf(false) }
+    var choosingRemote by rememberSaveable { mutableStateOf(false) }
+    val saved by model.rules.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    fun selected(uri: String) { model.checkBackupDirectory(uri, cleanup) { info -> source = uri; if (name.isBlank()) name = info.name } }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        result.data?.data?.let { uri -> try {
+            val granted = result.data!!.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            require(granted and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0) { "未获得目录读取权限，请重新授权" }
+            val persistentFlags = if (granted and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION else Intent.FLAG_GRANT_READ_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, persistentFlags)
+            selected(uri.toString())
+        } catch (exception: Exception) { model.notify(exception.message ?: "长期目录授权失败，请选择设备目录或系统文件管理器") } }
+    }
+    fun systemPicker() = picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
+    val destination = if (followPath) settings.fileUploadPath else remote
+    EditorLayout("保存规则", { model.saveBackup(initial.copy(name = name, sourceTreeUri = source, remotePath = destination, followUploadPath = followPath,
+        stableSeconds = stable.toLongOrNull() ?: 0, deleteAfterVerify = cleanup, enabled = enabled, recursive = recursive), close) }) {
+        UiCard { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { EditField("规则名称", name, { name = it }, "给这条文件备份规则起个名字，便于在文件备份页切换") } }
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("本地备份目录", if (source.isBlank()) "选择设备目录或系统授权目录" else folderLabel(source), Icons.Outlined.Folder) { chooseDevice = true }
+            if (source.isNotBlank()) { GroupDivider(); MenuRow("检查目录读取权限", "验证目录与文件是否可读", Icons.Outlined.Security) { selected(source) } }
+        }
+        UiCard {
+            ToggleRow("跟随配置上传目录", followPath, { if (!it) remote = destination; followPath = it })
+            Spacer(Modifier.height(6.dp))
+            if (followPath) {
+                AppText("远端目录", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                AppText(destination, maxLines = 3)
+                AppText("跟随 OpenList 文件上传目录", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) { EditField("远端目录", remote, { remote = it.replace('\n', ' ') }, multiline = true) }
+                    IconButton(onClick = { choosingRemote = true }) { Icon(Icons.Outlined.Folder, "选择远端目录", Modifier.size(24.dp)) }
+                }
+            }
+        }
+        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("校验后清理本地", cleanup, { cleanup = it }, "新文件和重复文件均先校验远端") }
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow(if (advanced) "收起扫描选项" else "扫描选项", "名称、子目录与稳定等待", onClick = { advanced = !advanced })
+            if (advanced) {
+                GroupDivider()
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    EditField("稳定等待（秒）", stable, { stable = it }, "至少 60 秒", KeyboardType.Number)
+                }
+                ToggleRow("启用规则", enabled, { enabled = it })
+                ToggleRow("包含子目录", recursive, { recursive = it })
+            }
+        }
+        if (saved.any { it.id == initial.id }) ActionButton("移除此规则", { model.deleteRule(initial.id); close() }, Modifier.fillMaxWidth(), primary = false)
+    }
+    if (choosingRemote) RemoteDirectoryPicker(model, settings, "",
+        if (remote.isBlank()) settings.fileUploadPath else remote,
+        "选择文件远端目录",
+        { path -> remote = path; choosingRemote = false }, { choosingRemote = false })
+    if (chooseDevice) LocalDirectoryPicker(model, source, { uri -> chooseDevice = false; selected(uri) }, ::systemPicker, { chooseDevice = false })
+}
+
+@Composable
+private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, open: (String) -> Unit) {
+    val context = LocalContext.current
+    val appVersion = remember(context) { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty().ifBlank { "?" } }
+    val fileAccess by model.fileAccess.collectAsStateWithLifecycle()
+    val localNetwork by model.localNetworkAccess.collectAsStateWithLifecycle()
+    val localPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { model.refreshLocalNetworkAccess() }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> model.notify(if (granted) "通知已启用" else "可在应用内查看任务状态") }
+    PageColumn {
+        SectionLabel("同步服务")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("OpenList 连接", if (settings.baseUrl.isBlank()) "尚未配置" else "已配置", Icons.Outlined.Cloud) { open("connection") }
+            GroupDivider()
+            MenuRow("设备与调度", "${settings.deviceName} · 每 ${settings.intervalMinutes} 分钟", Icons.Outlined.Schedule) { open("schedule") }
+            GroupDivider()
+            MenuRow("配置备份", "导出备份、导入恢复", Icons.Outlined.SettingsBackupRestore) { open("configuration-backup") }
+            GroupDivider()
+            MenuRow("软件默认规则", "添加软件时勾选即按此默认规则", Icons.Outlined.Apps) { open("default-app-rule") }
+            GroupDivider()
+            MenuRow("最近任务", "查看最近 30 条任务", Icons.Outlined.Schedule) { open("recent-tasks") }
+        }
+        SectionLabel("权限")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("文件访问权限", if (fileAccess) "设备存储已授权" else "可使用系统授权目录", Icons.Outlined.Folder) { open("file-access") }
+            if (Build.VERSION.SDK_INT >= 37) {
+                GroupDivider()
+                MenuRow("局域网访问", if (localNetwork) "已授权，可使用局域网与 SSH 通道" else "局域网或 SSH 通道需要此权限", Icons.Outlined.Wifi) {
+                    localPermission.launch(dev.multisync.app.data.LOCAL_NETWORK_PERMISSION)
+                }
+            }
+            GroupDivider()
+            MenuRow("Root 授权", root, Icons.Outlined.Security) { model.checkRoot() }
+            if (Build.VERSION.SDK_INT >= 33) { GroupDivider(); MenuRow("任务通知", "查看后台同步状态", Icons.Outlined.Notifications) { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) } }
+        }
+        SectionLabel("诊断")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("导出日志", "任务日志导出到 Download/MultiSync", Icons.Outlined.Description) { model.exportLogs() }
+        }
+        SectionLabel("应用")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("外观", when (settings.theme) { "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统" }, Icons.Outlined.Palette) { open("appearance") }
+            GroupDivider()
+            MenuRow("关于", "多端同步 $appVersion", Icons.Outlined.Info) { open("about") }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionEditor(initial: Settings, model: SyncViewModel, close: () -> Unit, openGuide: () -> Unit) {
+    var url by rememberSaveable(initial.baseUrl) { mutableStateOf(initial.baseUrl) }
+    var username by rememberSaveable(initial.username) { mutableStateOf(initial.username) }
+    var password by remember { mutableStateOf("") }
+    var http by rememberSaveable(initial.allowHttp) { mutableStateOf(initial.allowHttp) }
+    var softwarePath by rememberSaveable(initial.softwareUploadPath) { mutableStateOf(initial.softwareUploadPath) }
+    var filePath by rememberSaveable(initial.fileUploadPath) { mutableStateOf(initial.fileUploadPath) }
+    var choosing by rememberSaveable { mutableStateOf("") }
+    var ssh by rememberSaveable(initial.sshEnabled) { mutableStateOf(initial.sshEnabled) }
+    var tunnelHelp by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val tunnelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.importUploadTunnel(uri, url) { ssh = true }
+    }
+    fun draft() = initial.copy(baseUrl = url, username = username, allowHttp = http, softwareUploadPath = softwarePath, fileUploadPath = filePath, sshEnabled = ssh)
+    EditorLayout("保存连接", { model.saveSettings(draft(), password) { password = ""; close() } }) {
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                EditField("WebDAV 地址", url, { url = it }, "例如 https://example.com/dav/", KeyboardType.Uri)
+                EditField("用户名", username, { username = it })
+                EditField("密码", password, { password = it }, if (initial.hasPassword) "已保存密码，留空保持" else "", KeyboardType.Password, password = true)
+            }
+        }
+        UiCard(padding = PaddingValues(0.dp)) {
+            ToggleRow("允许 HTTP", http, { http = it }, "默认使用 HTTPS")
+            AppText("若本地部署 OpenList，则需开启本选项", Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), size = 11.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+        }
+        SectionLabel("上传通道")
+        UiCard {
+            ToggleRow("使用加密上传通道", ssh, { ssh = it }, if (initial.hasSshTunnel) "已导入，可用于上传与校验" else "导入受限 SSH 上传通道（仅端口转发）")
+            Spacer(Modifier.height(10.dp))
+            ActionButton("导入上传通道", { tunnelPicker.launch(arrayOf("application/json", "text/*", "application/octet-stream")) }, Modifier.fillMaxWidth(), primary = false)
+            if (initial.hasSshTunnel) {
+                Spacer(Modifier.height(8.dp))
+                ActionButton("测试上传通道", { model.testUploadTunnel(draft(), password) }, Modifier.fillMaxWidth(), primary = false)
+            }
+            GroupDivider()
+            MenuRow(if (tunnelHelp) "收起加密通道说明" else "加密通道：用途与获取方式", "为什么用、怎么获取 SSH 通道", Icons.Outlined.HelpOutline) { tunnelHelp = !tunnelHelp }
+            if (tunnelHelp) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText("用途", weight = FontWeight.Medium, size = 13.sp)
+                    AppText("开启后，上传、下载和版本对比都会通过 SSH 只转发到本机 OpenList 的 127.0.0.1:5244，绕过 Cloudflare 或反向代理的请求限流（避免 HTTP 429），并降低公网延迟。该私钥仅用于端口转发，不能登录或执行命令；App 使用 Android Keystore 加密保存，并固定校验服务器主机密钥。通道绑定 OpenList 地址，换站点需重新导入。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Spacer(Modifier.height(4.dp))
+                    AppText("获取 SSH 通道（通用，自行创建）", weight = FontWeight.Medium, size = 13.sp)
+                    AppText("它就是一个“受限 SSH 端口转发通道”，可在任何运行 OpenList 的 Linux 服务器上自行创建，不依赖其他服务。所需字段：host、port、username、host_key、private_key、openlist_urls。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("前提：SSH 登录的就是运行 OpenList 的那台机器；OpenList 监听 127.0.0.1:5244 并提供 /dav；服务器允许 TCP 转发（sshd 默认开启）。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("1) 建只做转发的账号：sudo useradd -m -s /usr/sbin/nologin multisync", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("2) 生成专用密钥：ssh-keygen -t ed25519 -f multisync_tunnel -N \"\"", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("3) 把 multisync_tunnel.pub 写入 /home/multisync/.ssh/authorized_keys，并在行首加限制：no-pty,no-X11-forwarding,no-agent-forwarding,no-user-rc,permitopen=\"127.0.0.1:5244\"", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("4) 取 host_key：cat /etc/ssh/ssh_host_ed25519_key.pub，取 ssh-ed25519 之后那段 AAAA…", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("5) 组装 JSON 并存成 .json：{ \"host\":\"服务器地址\", \"port\":22, \"username\":\"multisync\", \"host_key\":\"AAAA…\", \"private_key\":\"第2步生成的私钥内容\", \"openlist_urls\":[\"https://你的 OpenList 域名\"] }", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText("6) 在此页「导入上传通道」选择该 .json → 打开「使用加密上传通道」→「测试上传通道」核验。openlist_urls 需与 WebDAV 地址的源站一致。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+            }
+        }
+        SectionLabel("上传与版本对比来源")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                UploadDirectoryField("软件上传目录", softwarePath, { softwarePath = it }, { choosing = "software" })
+                AppText("软件按应用名称创建子目录。文件备份的远端目录在每条文件备份规则里单独选择。", size = 11.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+            }
+        }
+        ActionButton("测试连接", { model.testConnection(draft(), password) }, Modifier.fillMaxWidth(), primary = false)
+        SectionLabel("OpenList 与 Termux")
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("OpenList 官方 GitHub", "OpenListTeam/OpenList", Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/OpenListTeam/OpenList"))) }
+            }
+            GroupDivider()
+            MenuRow("Termux GitHub", "termux/termux-app（无需 root 的终端）", Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/termux/termux-app"))) }
+            }
+            GroupDivider()
+            MenuRow("Termux 无 root 部署 OpenList", "查看部署步骤（本机 127.0.0.1，无需 root）", Icons.Outlined.HelpOutline, openGuide)
+        }
+    }
+    if (choosing.isNotEmpty()) RemoteDirectoryPicker(model, draft(), password,
+        if (choosing == "software") softwarePath else filePath,
+        if (choosing == "software") "选择软件目录" else "选择文件目录",
+        { path -> if (choosing == "software") softwarePath = path else filePath = path; choosing = "" }, { choosing = "" })
+}
+
+@Composable
+private fun UploadDirectoryField(label: String, value: String, change: (String) -> Unit, pick: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) { EditField(label, value, { change(it.replace('\n', ' ')) }) }
+        IconButton(onClick = pick) { Icon(Icons.Outlined.Folder, "选择$label", Modifier.size(24.dp)) }
+    }
+}
+
+@Composable
+private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () -> Unit) {
+    var name by rememberSaveable(initial.deviceName) { mutableStateOf(initial.deviceName) }
+    var interval by rememberSaveable(initial.intervalMinutes) { mutableStateOf(initial.intervalMinutes.toString()) }
+    var unmetered by rememberSaveable(initial.unmeteredOnly) { mutableStateOf(initial.unmeteredOnly) }
+    EditorLayout("保存设置", { model.savePreferences(initial.copy(deviceName = name, intervalMinutes = interval.toLongOrNull() ?: 0, unmeteredOnly = unmetered), close) }) {
+        UiCard { Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            EditField("本机名称", name, { name = it })
+            EditField("检查周期（分钟）", interval, { interval = it }, "至少 15 分钟，系统休眠时可能延迟", KeyboardType.Number)
+        } }
+        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "仅影响「自动检查」：开启后只在 Wi‑Fi 等不计流量网络自动同步，关闭则移动数据也会自动同步。手动检查不受此限制，请注意流量消耗") }
+    }
+}
+
+@Composable
+private fun AppearancePage(settings: Settings, model: SyncViewModel) {
+    PageColumn {
+        SectionLabel("主题")
+        UiCard(padding = PaddingValues(0.dp)) {
+            listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEachIndexed { index, (value, label) ->
+                if (index > 0) GroupDivider()
+                Row(Modifier.fillMaxWidth().selectable(settings.theme == value, role = Role.RadioButton,
+                    onClick = { model.setTheme(value) }).heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    AppText(label, Modifier.weight(1f), weight = FontWeight.Medium)
+                    if (settings.theme == value) Icon(Icons.Outlined.Check, "已选择", Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
+                }
+            }
+        }
+        AppText("字体大小跟随系统设置。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+    }
+}
+
+@Composable
+private fun AboutPage(model: SyncViewModel) {
+    var licenses by rememberSaveable { mutableStateOf(false) }
+    val resources = LocalResources.current
+    val context = LocalContext.current
+    val appVersion = remember(context) { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty().ifBlank { "?" } }
+    val update by model.appUpdate.collectAsStateWithLifecycle()
+    PageColumn {
+        UiCard {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Image(painterResource(R.drawable.ic_sync), null, Modifier.size(44.dp))
+                Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
+            }
+            Spacer(Modifier.height(14.dp))
+            AppText("支持单 APK 同步、共享目录归档与远端文件浏览；“自动安装”与应用私有数据备份/恢复需要 Root，其余功能均无需 Root；分包安装尚未开放。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("检查更新", when {
+                update.checking -> "正在检查…"
+                update.error.isNotBlank() -> update.error
+                update.upToDate -> "已是最新版本 ${update.latest}"
+                update.latest.isNotBlank() -> "发现新版本 ${update.latest}"
+                else -> "通过 GitHub 检查新版本"
+            }, Icons.Outlined.SystemUpdate) { model.checkAppUpdate() }
+            if (update.url.isNotBlank()) {
+                GroupDivider()
+                Column(Modifier.padding(16.dp)) {
+                    ActionButton("下载并安装 ${update.latest}", { model.downloadAndInstallUpdate(update) }, Modifier.fillMaxWidth())
+                }
+            }
+        }
+        UiCard(padding = PaddingValues(0.dp)) {
+            MenuRow("项目主页", "https://github.com/A-LIGE-Z/MultiSync", Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/A-LIGE-Z/MultiSync"))) }
+            }
+        }
+        UiCard(padding = PaddingValues(0.dp)) { MenuRow("开源许可", "Miuix、Kotlin、AndroidX、OkHttp", onClick = { licenses = !licenses }) }
+        if (licenses) UiCard { AppText(remember(resources) { resources.openRawResource(R.raw.open_source_licenses).bufferedReader().use { it.readText() } }, size = 11.sp) }
+    }
+}
+
+private fun folderLabel(uri: String): String = Uri.parse(uri).lastPathSegment.orEmpty().substringAfter(':').ifBlank { "已选择目录" }
