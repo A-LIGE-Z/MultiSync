@@ -516,6 +516,11 @@ class SyncCoordinator(private val application: SyncApplication) {
             }
         } catch (conflict: RemoteContentConflict) {
             log(label, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", scope = SyncScope.APPS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            log(label, "上传失败", friendlyError(exception), "error", scope = SyncScope.APPS)
+            throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
 
@@ -527,6 +532,11 @@ class SyncCoordinator(private val application: SyncApplication) {
         val connection = credentials.settings
         require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
         check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再上传安装包" }
+        val label = runCatching { packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString() }
+            .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+        val named = rule.copy(applicationName = label)
+        val path = appUploadPath(named, connection.softwareUploadPath)
+        val resolvedRule = named.copy(remotePath = path, publish = true, subscribe = false)
         var tunnel: SshOpenListTunnel? = null
         try {
             if (connection.sshEnabled) {
@@ -534,8 +544,13 @@ class SyncCoordinator(private val application: SyncApplication) {
             }
             val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                 tunnel != null || connection.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
-                onUploadEvent = { stage, message -> runBlocking { log(rule.name, stage, message, runId = runId, scope = SyncScope.APPS) } }, secureTunnel = tunnel != null)
-            syncApp(rule.copy(publish = true, subscribe = false), cloud, connection.deviceId, emptyList(), emptyList(), stats, runId)
+                onUploadEvent = { stage, message -> runBlocking { log(resolvedRule.name, stage, message, runId = runId, scope = SyncScope.APPS) } }, secureTunnel = tunnel != null)
+            syncApp(resolvedRule, cloud, connection.deviceId, emptyList(), emptyList(), stats, runId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            log(resolvedRule.name, "上传失败", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+            throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
         "完成"
     }
@@ -564,6 +579,11 @@ class SyncCoordinator(private val application: SyncApplication) {
             checkNotNull(syncPrivateData(named.copy(remotePath = path), cloud, connection.deviceId, connection.deviceName, stats, runId, force = true)) {
                 "私有目录备份未完成"
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            log(named.name, "私有目录备份失败", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+            throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
 

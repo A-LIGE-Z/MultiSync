@@ -215,10 +215,12 @@ class WebDavClient(
             execute(transport, request(parent).method("MKCOL", null).build()).use {
                 if (!it.isSuccessful) {
                     val code = it.code
-                    check(code == 405 || code == 423) { "远端目录创建失败（HTTP $code）" }
-                    var existsNow = exists(parent)
+                    // Existing directories or OpenList virtual mount roots may return 403/405/409/423/500 on MKCOL;
+                    // confirm existence before failing so mount roots never abort uploads.
+                    check(code in listOf(403, 405, 409, 423, 500)) { "远端目录创建失败（HTTP $code）" }
+                    var existsNow = runCatching { exists(parent) }.getOrDefault(false)
                     var tries = 0
-                    while (!existsNow && tries < 6) { Thread.sleep(300); existsNow = exists(parent); tries++ }
+                    while (!existsNow && tries < 6) { Thread.sleep(300); existsNow = runCatching { exists(parent) }.getOrDefault(false); tries++ }
                     check(existsNow) { "远端目录创建失败（HTTP $code）" }
                 }
             }
