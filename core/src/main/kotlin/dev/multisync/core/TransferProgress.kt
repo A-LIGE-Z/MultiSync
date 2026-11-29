@@ -16,7 +16,7 @@ data class TransferProgress(
     val bytesPerSecond: Double get() = if (elapsedMillis > 0) bytes.toDouble() * 1000 / elapsedMillis else 0.0
 }
 
-internal class TransferTracker(private val direction: TransferDirection, private val path: String,
+class TransferTracker(private val direction: TransferDirection, private val path: String,
     private val total: Long?, private val report: (TransferProgress) -> Unit) {
     private var started = System.nanoTime()
     private var lastReport = 0L

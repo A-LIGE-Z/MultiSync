@@ -50,7 +50,7 @@ interface SyncDao {
     @Query("DELETE FROM rules WHERE id = :id") suspend fun deleteRule(id: String)
     @Query("DELETE FROM rules") suspend fun clearRules()
     @Query("DELETE FROM observations") suspend fun clearObservations()
-    @Query("SELECT * FROM logs ORDER BY id DESC LIMIT 200") fun observeLogs(): Flow<List<TaskLog>>
+    @Query("SELECT * FROM logs ORDER BY id DESC LIMIT 500") fun observeLogs(): Flow<List<TaskLog>>
     @Query("SELECT * FROM logs ORDER BY id ASC") suspend fun allLogs(): List<TaskLog>
     @Insert suspend fun addLog(log: TaskLog)
     @Query("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)") suspend fun trimLogs()

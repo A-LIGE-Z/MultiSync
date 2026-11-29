@@ -63,6 +63,9 @@ import dev.multisync.core.BackupRule
 import dev.multisync.core.CatalogRelease
 import dev.multisync.core.InstalledApp
 import dev.multisync.core.PRIVATE_DATA_DIR
+import dev.multisync.core.TransferDirection
+import dev.multisync.core.TransferPhase
+import dev.multisync.core.TransferProgress
 import dev.multisync.core.VersionRelation
 import dev.multisync.core.SyncJson
 import dev.multisync.core.normalizeRemoteDirectory
@@ -171,6 +174,7 @@ fun SyncApp(model: SyncViewModel) {
                 "files" -> "已备份文件"
                 "backupRules" -> "文件备份规则"
                 "taskLogs" -> "任务详情"
+                "all-logs" -> "任务日志"
                 "deployGuide" -> "Termux 部署 OpenList"
                 "default-app-rule" -> "软件默认规则"
                 "recent-tasks" -> "最近任务"
@@ -235,7 +239,8 @@ fun SyncApp(model: SyncViewModel) {
                                     "private-data" -> selectedPrivateDataRule?.let { AppPrivateDataPage(it, model) }
                                     "files" -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
                                     "backupRules" -> BackupPage(backups, ::newBackup, { backupPayload = SyncJson.encodeToString(it); detail = "backup" })
-                                    "taskLogs" -> TaskLogsPage(logs.filter { it.runId == taskRunId })
+                                    "taskLogs" -> TaskLogsPage(logs.filter { it.runId == taskRunId }, model)
+                                    "all-logs" -> LogViewerPage(logs, model)
                                     "deployGuide" -> DeployGuidePage()
                                     "default-app-rule" -> DefaultAppRulePage(model, ::closeDetail)
                                     "recent-tasks" -> RecentTasksPage(logs) { id -> taskRunId = id; detail = "taskLogs" }
@@ -476,7 +481,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
         }
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionButton("本地软件", { softwareTab = 0; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 0, compact = true)
@@ -484,14 +489,15 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 ActionButton("备份软件", { softwareTab = 2; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 2, compact = true)
             }
         }
-        if (appsTransfer.active && !appsTransfer.manualDownload) {
-            item { TransferCard(appsTransfer, cancel = model::cancelAppsSync, cancelLabel = "取消检查") }
+        if (appsTransfer.active && appsTransfer.direction == TransferDirection.UPLOAD && !appsTransfer.manualDownload) {
+            item { TransferCard(appsTransfer, cancel = model::cancelAppsSync, cancelLabel = "取消检查", onClick = { openRecords("upload") }) }
         } else if (appsSyncRunning) {
             item {
                 TransferCard(
-                    SyncTransferState(active = true, ruleName = "软件检查", stage = "等待开始", scope = SyncScope.APPS),
+                    SyncTransferState(active = true, ruleName = "软件检查", stage = "等待开始", scope = SyncScope.APPS, direction = TransferDirection.UPLOAD, category = "软件检查"),
                     cancel = model::cancelAppsSync,
                     cancelLabel = "取消检查",
+                    onClick = { openRecords("upload") },
                 )
             }
         } else if (latestSoftwareTask != null && softwareTab == 0) {
@@ -1045,31 +1051,66 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
     val transfers by model.transfers.collectAsStateWithLifecycle()
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
     val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
+    val appsSyncRunning by model.appsSyncRunning.collectAsStateWithLifecycle()
+    val backupsSyncRunning by model.backupsSyncRunning.collectAsStateWithLifecycle()
     val apkDownloads by model.apkDownloads.collectAsStateWithLifecycle()
+    val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
+    val appUpdateTransfer by model.appUpdateTransfer.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]
+    val ownPkg = context.packageName
+
     val downloadRecords = remember(transfers) { transfers.filter { it.direction == "download" } }
     val uploadRecords = remember(transfers) { transfers.filter { it.direction == "upload" } }
-    val activeDownloads = remember(apkDownloads) { apkDownloads.values.filter { it.active } }
-    val activeUploads = listOfNotNull(
-        appsTransfer.takeIf { it.active && !it.manualDownload },
-        backupsTransfer.takeIf { it.active },
-    )
+
+    // Unified active downloads across ALL 4 sources (APK worker, archived files, private data restore, client update).
+    val activeApkDownloads = remember(apkDownloads) { apkDownloads.values.filter { it.active } }
+    val activeFileDownloads = remember(fileDownloads) { fileDownloads.entries.filter { it.value.active } }
+    val activeCoordinatorDownload = appsTransfer.takeIf { it.active && it.direction == TransferDirection.DOWNLOAD && !it.manualDownload }
+    val activeUpdateDownload = appUpdateTransfer.takeIf { it.active }
+    val activeDownloadCount = activeApkDownloads.size + activeFileDownloads.size +
+        (if (activeCoordinatorDownload != null) 1 else 0) + (if (activeUpdateDownload != null) 1 else 0)
+
+    // Unified active uploads across software check/upload, private data backup, and file backups (including queued states).
+    val activeAppsUpload = when {
+        appsTransfer.active && appsTransfer.direction == TransferDirection.UPLOAD && !appsTransfer.manualDownload -> appsTransfer
+        appsSyncRunning && !appsTransfer.active -> SyncTransferState(
+            active = true, ruleName = "软件检查", stage = "等待开始",
+            scope = SyncScope.APPS, direction = TransferDirection.UPLOAD, category = "软件检查",
+        )
+        else -> null
+    }
+    val activeBackupsUpload = when {
+        backupsTransfer.active && backupsTransfer.direction == TransferDirection.UPLOAD -> backupsTransfer
+        backupsSyncRunning && !backupsTransfer.active -> SyncTransferState(
+            active = true, ruleName = "文件备份", stage = "等待开始",
+            scope = SyncScope.BACKUPS, direction = TransferDirection.UPLOAD, category = "文件备份",
+        )
+        else -> null
+    }
+    val activeUploads = listOfNotNull(activeAppsUpload, activeBackupsUpload)
+    val activeUploadCount = activeUploads.size
+
     val recordMsg by model.recordsMessage.collectAsStateWithLifecycle()
     val recordTab = recordsTab
-    var showCompleted by rememberSaveable { mutableStateOf(false) }
-    var selectedDownloadIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    val validSelectedIds = remember(selectedDownloadIds, downloadRecords) {
-        val available = downloadRecords.map { it.id }.toSet()
-        selectedDownloadIds.filterTo(LinkedHashSet()) { it in available }
+    var showCompleted by rememberSaveable { mutableStateOf(true) }
+    var selectedRecordIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val currentRecords = if (recordTab == "download") downloadRecords else uploadRecords
+    val validSelectedIds = remember(selectedRecordIds, currentRecords) {
+        val available = currentRecords.map { it.id }.toSet()
+        selectedRecordIds.filterTo(LinkedHashSet()) { it in available }
     }
-    val selectionMode = recordTab == "download" && showCompleted && validSelectedIds.isNotEmpty()
-    fun toggleDownload(id: Long) {
-        selectedDownloadIds = if (id in validSelectedIds) validSelectedIds - id else validSelectedIds + id
+    val selectionMode = showCompleted && validSelectedIds.isNotEmpty()
+    fun toggleRecord(id: Long) {
+        selectedRecordIds = if (id in validSelectedIds) validSelectedIds - id else validSelectedIds + id
     }
-    BackHandler(enabled = selectionMode) { selectedDownloadIds = emptySet() }
-    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    BackHandler(enabled = selectionMode) { selectedRecordIds = emptySet() }
+
+    LazyColumn(
+        Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         if (recordMsg.isNotBlank()) item {
             UiCard(padding = PaddingValues(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1080,88 +1121,170 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
         }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionButton("下载 (${downloadRecords.size})", { selectedDownloadIds = emptySet(); onRecordsTab("download") }, Modifier.weight(1f), primary = recordTab == "download")
-                ActionButton("上传 (${uploadRecords.size})", { selectedDownloadIds = emptySet(); onRecordsTab("upload") }, Modifier.weight(1f), primary = recordTab == "upload")
+                val dlTabLabel = if (activeDownloadCount > 0) "下载 · ${activeDownloadCount}进行中" else "下载 (${downloadRecords.size})"
+                val ulTabLabel = if (activeUploadCount > 0) "上传 · ${activeUploadCount}进行中" else "上传 (${uploadRecords.size})"
+                ActionButton(dlTabLabel, { selectedRecordIds = emptySet(); onRecordsTab("download") }, Modifier.weight(1f).height(40.dp), primary = recordTab == "download", compact = true)
+                ActionButton(ulTabLabel, { selectedRecordIds = emptySet(); onRecordsTab("upload") }, Modifier.weight(1f).height(40.dp), primary = recordTab == "upload", compact = true)
             }
         }
-        val completedRecords = if (recordTab == "download") downloadRecords else uploadRecords
-        if (recordTab == "download") {
-            item { SectionLabel("下载任务（${activeDownloads.size}）") }
-            if (activeDownloads.isEmpty()) item { UiCard { AppText("无进行中的下载任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
-            else items(activeDownloads, key = { it.packageName }) { d -> ActiveDownloadCard(d, locale) { model.cancelApkDownload(d.packageName) } }
-        } else {
-            item { SectionLabel("上传任务（${activeUploads.size}）") }
-            if (activeUploads.isEmpty()) item { UiCard { AppText("无进行中的上传任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
-            else items(activeUploads, key = { it.scope.name }) { task ->
+        if (recordTab == "download" && activeDownloadCount > 0) {
+            item { SectionLabel("进行中的下载（$activeDownloadCount）") }
+            if (activeUpdateDownload != null) {
+                item(key = "active-app-update") {
+                    TransferCard(activeUpdateDownload, cancel = model::cancelAppUpdateDownload, cancelLabel = "取消下载")
+                }
+            }
+            if (activeCoordinatorDownload != null) {
+                item(key = "active-coord-download") {
+                    TransferCard(activeCoordinatorDownload)
+                }
+            }
+            items(activeApkDownloads, key = { "apk-dl:${it.packageName}" }) { d ->
+                ActiveDownloadCard(d, locale) { model.cancelApkDownload(d.packageName) }
+            }
+            items(activeFileDownloads, key = { "file-dl:${it.key}" }) { (key, state) ->
+                val progress = TransferProgress(
+                    direction = TransferDirection.DOWNLOAD,
+                    path = state.fileName,
+                    bytes = state.done,
+                    totalBytes = state.total.takeIf { it > 0 },
+                    elapsedMillis = 0L,
+                    phase = TransferPhase.TRANSFERRING,
+                ).let { base ->
+                    if (state.bytesPerSecond > 0 && state.done > 0) {
+                        val elapsed = ((state.done / state.bytesPerSecond) * 1000.0).toLong().coerceAtLeast(1L)
+                        base.copy(elapsedMillis = elapsed)
+                    } else base
+                }
+                TransferCard(
+                    SyncTransferState(
+                        active = true,
+                        ruleName = state.fileName.ifBlank { "备份文件" },
+                        stage = state.status.ifBlank { "下载中" },
+                        network = progress,
+                        direction = TransferDirection.DOWNLOAD,
+                        category = "备份文件",
+                    ),
+                    cancel = { model.cancelFileDownload(key) },
+                    cancelLabel = "取消下载",
+                )
+            }
+        } else if (recordTab == "upload" && activeUploadCount > 0) {
+            item { SectionLabel("进行中的上传（$activeUploadCount）") }
+            items(activeUploads, key = { "upload:${it.scope.name}" }) { task ->
+                val isBackup = task.scope == SyncScope.BACKUPS
+                val cancelText = when (task.category) {
+                    "软件检查", "文件备份" -> "取消检查"
+                    else -> "取消任务"
+                }
                 TransferCard(
                     task,
-                    cancel = if (task.scope == SyncScope.BACKUPS) model::cancelBackupsSync else model::cancelAppsSync,
-                    cancelLabel = "取消检查",
+                    cancel = if (isBackup) model::cancelBackupsSync else model::cancelAppsSync,
+                    cancelLabel = cancelText,
                 )
             }
         }
         item {
             Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp, onClick = {
                 showCompleted = !showCompleted
-                if (!showCompleted) selectedDownloadIds = emptySet()
+                if (!showCompleted) selectedRecordIds = emptySet()
             }) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AppText("已完成记录（${completedRecords.size}）", Modifier.weight(1f), weight = FontWeight.Medium, maxLines = 1)
+                    AppText(
+                        if (recordTab == "download") "下载历史（${downloadRecords.size}）" else "上传历史（${uploadRecords.size}）",
+                        Modifier.weight(1f),
+                        weight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
                     AppText(if (showCompleted) "收起 ▲" else "展开 ▼", size = 12.sp, color = MiuixTheme.colorScheme.primary)
                 }
             }
         }
         if (showCompleted) {
             if (selectionMode) {
-                val chosen = downloadRecords.filter { it.id in validSelectedIds }
-                val allSelected = downloadRecords.isNotEmpty() && validSelectedIds.size >= downloadRecords.size
+                val chosen = currentRecords.filter { it.id in validSelectedIds }
+                val allSelected = currentRecords.isNotEmpty() && validSelectedIds.size >= currentRecords.size
                 item {
                     UiCard(padding = PaddingValues(10.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AppText("已选 ${chosen.size} 条下载记录", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                            AppText("已选 ${chosen.size} 条记录", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
                             ActionButton(if (allSelected) "取消全选" else "全选", {
-                                selectedDownloadIds = if (allSelected) emptySet() else downloadRecords.map { it.id }.toSet()
+                                selectedRecordIds = if (allSelected) emptySet() else currentRecords.map { it.id }.toSet()
                             }, compact = true, primary = false)
-                            ActionButton("取消", { selectedDownloadIds = emptySet() }, compact = true, primary = false)
+                            ActionButton("取消", { selectedRecordIds = emptySet() }, compact = true, primary = false)
                         }
                         Spacer(Modifier.height(8.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionButton("仅删记录", {
-                                model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
-                                selectedDownloadIds = emptySet()
-                            }, Modifier.weight(1f).height(40.dp), compact = true, primary = false)
-                            ActionButton("删除记录和文件", {
-                                android.app.AlertDialog.Builder(context)
-                                    .setTitle("删除下载记录和本地文件")
-                                    .setMessage("将删除选中的 ${chosen.size} 条下载记录，并同时删除对应的本地已下载文件（若仍存在）。此操作不可撤销，确定继续？")
-                                    .setPositiveButton("确定删除") { _, _ ->
-                                        model.deleteDownloadRecords(chosen, deleteLocalFiles = true)
-                                        selectedDownloadIds = emptySet()
-                                    }
-                                    .setNegativeButton("取消", null)
-                                    .show()
-                            }, Modifier.weight(1f).height(40.dp), compact = true)
+                        if (recordTab == "download") {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton("仅删记录", {
+                                    model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
+                                    selectedRecordIds = emptySet()
+                                }, Modifier.weight(1f).height(40.dp), compact = true, primary = false)
+                                ActionButton("删除记录和文件", {
+                                    android.app.AlertDialog.Builder(context)
+                                        .setTitle("删除下载记录和本地文件")
+                                        .setMessage("将删除选中的 ${chosen.size} 条下载记录，并同时删除对应的本地已下载文件（若仍存在）。此操作不可撤销，确定继续？")
+                                        .setPositiveButton("确定删除") { _, _ ->
+                                            model.deleteDownloadRecords(chosen, deleteLocalFiles = true)
+                                            selectedRecordIds = emptySet()
+                                        }
+                                        .setNegativeButton("取消", null)
+                                        .show()
+                                }, Modifier.weight(1f).height(40.dp), compact = true)
+                            }
+                        } else {
+                            ActionButton("删除选中记录（保留远端文件）", {
+                                model.deleteUploadRecords(chosen)
+                                selectedRecordIds = emptySet()
+                            }, Modifier.fillMaxWidth().height(40.dp), compact = true)
                         }
                     }
                 }
             }
-            if (completedRecords.isEmpty()) item { UiCard { AppText("暂无记录", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
-            else if (recordTab == "download") items(downloadRecords, key = { it.id }) { record ->
-                TransferRow(
-                    model = model,
-                    t = record,
-                    locale = locale,
-                    onClick = { if (selectionMode) toggleDownload(record.id) else model.installFromRecord(record) },
-                    onLongClick = { toggleDownload(record.id) },
-                    selectionMode = selectionMode,
-                    selected = record.id in validSelectedIds,
-                )
+            if (currentRecords.isEmpty()) {
+                item {
+                    UiCard {
+                        AppText(
+                            if (recordTab == "download") "暂无下载记录" else "暂无上传记录",
+                            size = 13.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                }
+            } else if (recordTab == "download") {
+                items(downloadRecords, key = { it.id }) { record ->
+                    TransferRow(
+                        model = model,
+                        t = record,
+                        ownPackage = ownPkg,
+                        locale = locale,
+                        onClick = { if (selectionMode) toggleRecord(record.id) else model.installFromRecord(record) },
+                        onLongClick = { toggleRecord(record.id) },
+                        selectionMode = selectionMode,
+                        selected = record.id in validSelectedIds,
+                    )
+                }
+            } else {
+                items(uploadRecords, key = { it.id }) { record ->
+                    TransferRow(
+                        model = model,
+                        t = record,
+                        ownPackage = ownPkg,
+                        locale = locale,
+                        onClick = { if (selectionMode) toggleRecord(record.id) },
+                        onRetry = {
+                            if (record.packageName.isNotBlank()) model.syncNowSoftware() else model.syncNowBackups()
+                        },
+                        onLongClick = { toggleRecord(record.id) },
+                        selectionMode = selectionMode,
+                        selected = record.id in validSelectedIds,
+                    )
+                }
             }
-            else items(uploadRecords, key = { it.id }) { record -> TransferRow(model, record, locale, {}, { model.syncNow() }) }
-            if (!selectionMode) {
+            if (!selectionMode && currentRecords.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(2.dp))
-                    ActionButton("清空记录", model::clearTransfers, Modifier.fillMaxWidth(), primary = false, enabled = transfers.isNotEmpty())
+                    ActionButton("清空全部传输记录", model::clearTransfers, Modifier.fillMaxWidth(), primary = false, enabled = transfers.isNotEmpty())
                 }
             }
         }
@@ -1170,15 +1293,26 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
 
 @Composable
 private fun ActiveDownloadCard(d: ApkDownloadState, locale: java.util.Locale, cancel: () -> Unit) {
-    UiCard(padding = PaddingValues(12.dp)) {
+    UiCard(padding = PaddingValues(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            ) {
+                AppText("软件安装包", size = 10.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 1)
+            }
             AppText(d.fileName.ifBlank { d.packageName }, Modifier.weight(1f), size = 13.sp, weight = FontWeight.Medium, maxLines = 2)
             AppText(if (d.progressTotal > 0) "下载中" else "等待中", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
-        if (d.status.isNotBlank()) AppText(d.status, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+        if (d.status.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            AppText(d.status, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+        }
         Spacer(Modifier.height(8.dp))
         val fraction = if (d.progressTotal > 0) (d.progressDone.toFloat() / d.progressTotal).coerceIn(0f, 1f) else null
-        Box(Modifier.fillMaxWidth().height(5.dp).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
+        Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
             if (fraction != null) Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
         }
         Spacer(Modifier.height(7.dp))
@@ -1188,8 +1322,15 @@ private fun ActiveDownloadCard(d: ApkDownloadState, locale: java.util.Locale, ca
             AppText(fraction?.let { "${(it * 100).toInt()}%" } ?: "传输中", size = 11.sp)
         }
         Spacer(Modifier.height(8.dp))
-        ActionButton("取消下载", cancel, Modifier.fillMaxWidth(), primary = false)
+        ActionButton("取消下载", cancel, Modifier.fillMaxWidth(), primary = false, compact = true)
     }
+}
+
+private fun transferCategoryLabel(t: TransferRecord, ownPackage: String): String = when {
+    t.packageName == ownPackage -> "应用更新"
+    t.name.endsWith(".tar.gz", ignoreCase = true) || t.name.contains("私有目录") || t.detail.startsWith("restored:") -> "私有目录"
+    t.packageName.isNotBlank() || t.name.endsWith(".apk", ignoreCase = true) -> "软件安装包"
+    else -> "备份文件"
 }
 
 private fun fmtBytes(bytes: Long, locale: java.util.Locale): String {
@@ -1204,6 +1345,7 @@ private fun fmtBytes(bytes: Long, locale: java.util.Locale): String {
 private fun TransferRow(
     model: SyncViewModel,
     t: TransferRecord,
+    ownPackage: String,
     locale: java.util.Locale,
     onClick: () -> Unit,
     onRetry: (() -> Unit)? = null,
@@ -1216,6 +1358,9 @@ private fun TransferRow(
     } else {
         Modifier.fillMaxWidth().clickable(onClick = onClick)
     }
+    val category = remember(t.packageName, t.name, t.detail, ownPackage) { transferCategoryLabel(t, ownPackage) }
+    val failed = t.status == "failed"
+    val statusColor = if (failed) Color(0xFFD95454) else MiuixTheme.colorScheme.primary
     Card(modifier, insideMargin = PaddingValues(14.dp), cornerRadius = 16.dp) {
         if (selectionMode) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1236,27 +1381,46 @@ private fun TransferRow(
                 else runCatching { Uri.parse(t.detail) }.getOrNull()?.takeIf { it.scheme == "file" }?.path.orEmpty()
             }
             if (t.packageName.isNotBlank() || localApkPath.isNotBlank()) {
-                ApplicationIcon(model, t.packageName, t.name.ifBlank { t.packageName }, 28.dp, apkPath = localApkPath)
+                ApplicationIcon(model, t.packageName, t.name.ifBlank { t.packageName }, 32.dp, apkPath = localApkPath)
             } else {
                 val icon = when {
                     t.name.endsWith(".apk", ignoreCase = true) -> Icons.Outlined.InsertDriveFile
                     t.direction == "upload" -> Icons.Outlined.CloudUpload
                     else -> Icons.Outlined.CloudDownload
                 }
-                Icon(icon, null, Modifier.size(24.dp),
-                    tint = if (t.status == "failed") Color(0xFFD95454) else MiuixTheme.colorScheme.primary)
+                Icon(icon, null, Modifier.size(26.dp), tint = statusColor)
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        AppText(category, size = 10.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(statusColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        AppText(if (failed) "失败" else "成功", size = 10.sp, weight = FontWeight.Medium, color = statusColor, maxLines = 1)
+                    }
+                }
                 AppText(t.name.ifBlank { t.packageName }, weight = FontWeight.Medium, maxLines = 2)
                 val meta = listOfNotNull(
                     t.versionName.takeIf { it.isNotBlank() },
                     if (t.size > 0) fmtBytes(t.size, locale) else null,
                     SimpleDateFormat("MM-dd HH:mm", locale).format(Date(t.time)),
-                    if (t.status == "failed") "失败" else "成功",
                 ).joinToString(" · ")
                 AppText(meta, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                if (failed && t.detail.isNotBlank()) {
+                    AppText(t.detail, size = 11.sp, color = Color(0xFFD95454), maxLines = 3)
+                }
             }
-            if (!selectionMode && t.status == "failed" && onRetry != null) {
+            if (!selectionMode && failed && onRetry != null) {
                 ActionButton("重试", onRetry, compact = true)
             }
         }
@@ -1411,23 +1575,145 @@ private fun RecentTasksPage(logs: List<TaskLog>, openRun: (Long) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TaskLogsPage(logs: List<TaskLog>) {
+private fun TaskLogsPage(logs: List<TaskLog>, model: SyncViewModel) {
     val locale = LocalConfiguration.current.locales[0]
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (logs.isEmpty()) item { UiCard { AppText("暂无任务记录", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
-        items(logs, key = { it.id }) { log ->
-            UiCard(padding = PaddingValues(12.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        AppText(listOf(log.ruleName, log.stage).filter(String::isNotBlank).joinToString(" · "), size = 13.sp,
-                            weight = FontWeight.Medium, color = if (log.level == "error") Color(0xFFD95454) else MiuixTheme.colorScheme.onSurface, maxLines = 2)
-                        if (log.message.isNotBlank()) AppText(log.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
-                    }
-                    AppText(SimpleDateFormat("MM-dd HH:mm", locale).format(Date(log.time)), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        if (logs.isNotEmpty()) {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText("长按任意条目可复制 · 共 ${logs.size} 条", Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    ActionButton("复制全部", {
+                        model.copyText("多端同步任务详情", model.formatLogsText(logs.reversed()), "已复制 ${logs.size} 条日志")
+                    }, compact = true, primary = false)
                 }
             }
+        }
+        if (logs.isEmpty()) item { UiCard { AppText("暂无任务记录", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        items(logs, key = { it.id }) { log ->
+            LogEntryCard(log, locale) {
+                model.copyText("日志条目", model.formatLogLine(log), "已复制该条日志")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LogViewerPage(logs: List<TaskLog>, model: SyncViewModel) {
+    val locale = LocalConfiguration.current.locales[0]
+    var levelFilter by rememberSaveable { mutableStateOf("all") }
+    var query by rememberSaveable { mutableStateOf("") }
+    val errorCount = remember(logs) { logs.count { it.level == "error" } }
+    val successCount = remember(logs) { logs.count { it.level == "success" } }
+    val filtered = remember(logs, levelFilter, query) {
+        val q = query.trim()
+        logs.filter { log ->
+            val levelOk = when (levelFilter) {
+                "error" -> log.level == "error"
+                "success" -> log.level == "success"
+                else -> true
+            }
+            levelOk && (q.isEmpty() ||
+                log.ruleName.contains(q, ignoreCase = true) ||
+                log.stage.contains(q, ignoreCase = true) ||
+                log.message.contains(q, ignoreCase = true))
+        }
+    }
+    LazyColumn(
+        Modifier.widthIn(max = 680.dp).fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("全部 (${logs.size})", { levelFilter = "all" }, Modifier.weight(1f).height(38.dp), primary = levelFilter == "all", compact = true)
+                ActionButton("错误 ($errorCount)", { levelFilter = "error" }, Modifier.weight(1f).height(38.dp), primary = levelFilter == "error", compact = true)
+                ActionButton("成功 ($successCount)", { levelFilter = "success" }, Modifier.weight(1f).height(38.dp), primary = levelFilter == "success", compact = true)
+            }
+        }
+        item {
+            UiCard(padding = PaddingValues(12.dp)) {
+                EditField("筛选日志", query, { query = it }, "按软件名、阶段或错误信息搜索")
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionButton("复制全部 (${filtered.size})", {
+                        if (filtered.isEmpty()) model.toast("当前没有可复制的日志")
+                        else model.copyText("多端同步任务日志", model.formatLogsText(filtered.reversed()), "已复制 ${filtered.size} 条日志")
+                    }, Modifier.weight(1f).height(38.dp), compact = true, enabled = filtered.isNotEmpty())
+                    ActionButton("导出文件", { model.exportLogs() }, Modifier.weight(1f).height(38.dp), compact = true, primary = false)
+                }
+                Spacer(Modifier.height(6.dp))
+                AppText("提示：长按下方任意日志卡片可单独复制该条日志", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
+        }
+        if (filtered.isEmpty()) {
+            item {
+                UiCard {
+                    AppText(
+                        if (logs.isEmpty()) "暂无任务日志" else "没有符合筛选条件的日志",
+                        size = 13.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+        } else {
+            items(filtered, key = { it.id }) { log ->
+                LogEntryCard(log, locale) {
+                    model.copyText("日志条目", model.formatLogLine(log), "已复制该条日志")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LogEntryCard(log: TaskLog, locale: java.util.Locale, onLongClick: () -> Unit) {
+    val levelColor = when (log.level) {
+        "error" -> Color(0xFFD95454)
+        "success" -> MiuixTheme.colorScheme.primary
+        else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+    }
+    val levelLabel = when (log.level) {
+        "error" -> "错误"
+        "success" -> "成功"
+        else -> "信息"
+    }
+    Card(
+        Modifier.fillMaxWidth().combinedClickable(onClick = {}, onLongClick = onLongClick),
+        insideMargin = PaddingValues(12.dp),
+        cornerRadius = 16.dp,
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(levelColor.copy(alpha = 0.14f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                AppText(levelLabel, size = 10.sp, weight = FontWeight.Medium, color = levelColor, maxLines = 1)
+            }
+            AppText(
+                listOf(log.ruleName, log.stage).filter(String::isNotBlank).joinToString(" · "),
+                Modifier.weight(1f),
+                size = 13.sp,
+                weight = FontWeight.Medium,
+                color = if (log.level == "error") Color(0xFFD95454) else MiuixTheme.colorScheme.onSurface,
+                maxLines = 2,
+            )
+            AppText(
+                SimpleDateFormat("MM-dd HH:mm:ss", locale).format(Date(log.time)),
+                size = 11.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 1,
+            )
+        }
+        if (log.message.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            AppText(log.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 8)
         }
     }
 }
@@ -1516,13 +1802,13 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
         return (direct + inFolders).distinctBy { fkey(it) }
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (backupsTransfer.active) {
             item { TransferCard(backupsTransfer, cancel = model::cancelBackupsSync, cancelLabel = "取消检查") }
         } else if (backupsSyncRunning) {
             item {
                 TransferCard(
-                    SyncTransferState(active = true, ruleName = "文件备份", stage = "等待开始", scope = SyncScope.BACKUPS),
+                    SyncTransferState(active = true, ruleName = "文件备份", stage = "等待开始", scope = SyncScope.BACKUPS, direction = TransferDirection.UPLOAD, category = "文件备份"),
                     cancel = model::cancelBackupsSync,
                     cancelLabel = "取消检查",
                 )
@@ -1921,7 +2207,9 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
         }
         SectionLabel("诊断")
         UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("导出日志", "任务日志导出到 Download/MultiSync", Icons.Outlined.Description) { model.exportLogs() }
+            MenuRow("查看日志", "应用内查看与筛选日志，支持长按复制", Icons.Outlined.Description) { open("all-logs") }
+            GroupDivider()
+            MenuRow("导出日志", "任务日志导出到 Download/MultiSync", Icons.Outlined.Download) { model.exportLogs() }
         }
         SectionLabel("应用")
         UiCard(padding = PaddingValues(0.dp)) {

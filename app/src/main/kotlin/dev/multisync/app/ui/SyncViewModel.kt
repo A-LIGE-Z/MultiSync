@@ -11,9 +11,12 @@ import android.provider.MediaStore
 import android.content.Context
 import android.content.Intent
 import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import dev.multisync.app.data.TaskLog
 import dev.multisync.app.sync.ApkDownloadWorker
+import dev.multisync.app.sync.SyncTransferState
 import dev.multisync.app.sync.apkConnectionKey
 import java.io.File
 import java.util.UUID
@@ -107,8 +110,16 @@ data class AppUpdateState(val checking: Boolean = false, val latest: String = ""
 
 data class BackupApk(val path: String, val packageName: String, val label: String, val versionName: String, val versionCode: Long, val size: Long, val ruleName: String)
 
-data class FileDownloadState(val active: Boolean = false, val status: String = "", val error: String = "",
-    val done: Long = 0, val total: Long = 0, val savedPath: String = "")
+data class FileDownloadState(
+    val active: Boolean = false,
+    val status: String = "",
+    val error: String = "",
+    val done: Long = 0,
+    val total: Long = 0,
+    val savedPath: String = "",
+    val fileName: String = "",
+    val bytesPerSecond: Double = 0.0,
+)
 
 data class PrivateDataState(
     val packageName: String = "",
@@ -297,6 +308,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private var archivedGeneration = 0L
     private val mutableFileDownloads = MutableStateFlow<Map<String, FileDownloadState>>(emptyMap())
     val fileDownloads = mutableFileDownloads.asStateFlow()
+    private val fileDownloadJobs = mutableMapOf<String, Job>()
+    private val mutableAppUpdateTransfer = MutableStateFlow(SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新"))
+    val appUpdateTransfer = mutableAppUpdateTransfer.asStateFlow()
+    private var appUpdateJob: Job? = null
     private val mutableRecordsMessage = MutableStateFlow("")
     val recordsMessage = mutableRecordsMessage.asStateFlow()
     fun dismissRecordsMessage() { mutableRecordsMessage.value = "" }
@@ -656,17 +671,25 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         files.forEach { downloadArchivedFile(it) }
     }
 
+    fun cancelFileDownload(key: String) {
+        fileDownloadJobs.remove(key)?.cancel()
+        val current = mutableFileDownloads.value[key] ?: return
+        mutableFileDownloads.value = mutableFileDownloads.value + (key to current.copy(active = false, status = "已取消", bytesPerSecond = 0.0))
+        toast("已取消文件下载")
+    }
+
     fun downloadArchivedFile(file: ArchivedFile) {
         val rec = file.record
         val key = rec.sha256 + "|" + rec.relativePath + "|" + rec.originalName
         if (mutableFileDownloads.value[key]?.active == true) return
+        val displayName = (rec.relativePath.ifBlank { rec.originalName }).substringAfterLast('/').ifBlank { rec.originalName.ifBlank { "未命名文件" } }
         fun setState(s: FileDownloadState) { mutableFileDownloads.value = mutableFileDownloads.value + (key to s) }
-        setState(FileDownloadState(active = true, status = "下载中", total = rec.size))
-        viewModelScope.launch {
+        setState(FileDownloadState(active = true, status = "下载中", total = rec.size, fileName = displayName))
+        val job = viewModelScope.launch {
             try {
                 val connection = settings.value
                 require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
-                val saved = withContext(Dispatchers.IO) {
+                val saved = runInterruptible(Dispatchers.IO) {
                     val dir = ManagedStorage.filesDir(app) ?: error("请先在「设置 → 文件访问权限」授权")
                     val relPath = rec.relativePath.ifBlank { rec.originalName }
                     val out = File(dir, relPath.split('/').joinToString("/") { sanitizeFileName(it) })
@@ -677,7 +700,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                             tunnel != null || connection.allowHttp, secureTunnel = tunnel != null,
-                            onTransfer = { p -> setState(FileDownloadState(active = true, status = "下载中", done = p.bytes, total = p.totalBytes ?: rec.size)) })
+                            onTransfer = { p -> setState(FileDownloadState(active = true, status = "下载中", done = p.bytes, total = p.totalBytes ?: rec.size, fileName = displayName, bytesPerSecond = p.bytesPerSecond)) })
                         val rel = rec.relativePath.ifBlank { rec.originalName }
                         val candidates = listOfNotNull(
                             remoteChildPath(file.directory, "objects/${rec.sha256.take(2)}/${rec.sha256}/blob"),
@@ -718,14 +741,25 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     } finally { tunnel?.close() }
                 }
                 withContext(Dispatchers.IO) {
-                    app.database.dao().addTransfer(TransferRecord(direction = "download", name = rec.originalName, size = rec.size, status = "success", detail = saved))
+                    app.database.dao().addTransfer(TransferRecord(direction = "download", name = displayName, size = rec.size, status = "success", detail = saved))
                 }
-                setState(FileDownloadState(status = "已下载", done = rec.size, total = rec.size, savedPath = saved))
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (exception: Exception) {
-                setState(FileDownloadState(status = "下载失败", error = exception.message?.take(200) ?: "下载失败"))
+                setState(FileDownloadState(status = "已下载", done = rec.size, total = rec.size, savedPath = saved, fileName = displayName))
+            } catch (cancelled: CancellationException) {
+                setState(FileDownloadState(active = false, status = "已取消", fileName = displayName))
+                throw cancelled
+            } catch (exception: Exception) {
+                val err = exception.message?.take(200) ?: "下载失败"
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        app.database.dao().addTransfer(TransferRecord(direction = "download", name = displayName, size = rec.size, status = "failed", detail = err))
+                    }
+                }
+                setState(FileDownloadState(status = "下载失败", error = err, fileName = displayName))
+            } finally {
+                fileDownloadJobs.remove(key)
             }
         }
+        fileDownloadJobs[key] = job
     }
 
     fun browseRemoteDirectories(draft: Settings, password: String, path: String = "/") {
@@ -1247,6 +1281,48 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         toast("规则已移除，远端归档保留")
     }
 
+    fun copyText(label: String, text: String, toastMessage: String = "已复制到剪贴板") {
+        runCatching {
+            val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+            toast(toastMessage)
+        }.onFailure {
+            toast("复制失败")
+        }
+    }
+
+    fun formatLogLine(log: TaskLog): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        return "${fmt.format(Date(log.time))} [${log.level}] ${log.ruleName} · ${log.stage}${if (log.message.isNotBlank()) " · ${log.message}" else ""}"
+    }
+
+    fun formatLogsText(items: List<TaskLog>): String {
+        val now = Date()
+        val versionName = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull().orEmpty()
+        return buildString {
+            appendLine("多端同步 · 任务日志")
+            appendLine("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now)}")
+            appendLine("应用版本: $versionName (${app.packageName})")
+            appendLine("设备名称: ${settings.value.deviceName}")
+            appendLine("OpenList: ${if (settings.value.baseUrl.isBlank()) "未配置" else "[已配置，已脱敏]"}")
+            appendLine("软件上传目录: ${settings.value.softwareUploadPath}")
+            appendLine("文件上传目录: ${settings.value.fileUploadPath}")
+            appendLine("日志条数: ${items.size}")
+            appendLine("------------------------------------------------------------")
+            items.forEach { appendLine(formatLogLine(it)) }
+        }
+    }
+
+    fun deleteUploadRecords(records: List<TransferRecord>) = action {
+        if (records.isEmpty()) return@action
+        withContext(Dispatchers.IO) {
+            records.map { it.id }.chunked(500).forEach { batch -> dao.deleteTransfers(batch) }
+        }
+        val msg = "已删除 ${records.size} 条上传记录"
+        mutableRecordsMessage.value = msg
+        toast(msg)
+    }
+
     fun clearTransfers() = action {
         withContext(Dispatchers.IO) { dao.clearTransfers() }
         toast("传输记录已清空")
@@ -1408,103 +1484,159 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelAppUpdateDownload() {
+        appUpdateJob?.cancel()
+        appUpdateJob = null
+        mutableAppUpdateTransfer.value = SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新")
+        toast("已取消更新下载")
+    }
+
     /** Downloads the discovered update APK to Download/MultiSync, verifies its package identity and signature, then opens the installer. */
-    fun downloadAndInstallUpdate(target: AppUpdateState = mutableAppUpdate.value) = action {
-        if (target.url.isBlank()) { notify("请先检查更新"); return@action }
-        require(target.url.startsWith("https://")) { "更新地址必须使用 HTTPS" }
+    fun downloadAndInstallUpdate(target: AppUpdateState = mutableAppUpdate.value) {
+        if (target.url.isBlank()) { notify("请先检查更新"); return }
+        if (appUpdateJob?.isActive == true) { toast("更新包正在下载中"); return }
+        if (!target.url.startsWith("https://")) { notify("更新地址必须使用 HTTPS"); return }
         val ver = sanitizeFileName(target.latest.ifBlank { "latest" })
         val fileName = "多端同步_$ver.apk"
         notify("正在下载更新 ${target.latest}…")
-        val (installUri, savedLabel) = withContext(Dispatchers.IO) {
-            val client = OkHttpClient.Builder().build()
-            val request = Request.Builder().url(target.url).header("User-Agent", "MultiSync").build()
-            val temp = File(app.cacheDir, "update-$ver-${System.currentTimeMillis()}.apk")
+        mutableAppUpdateTransfer.value = SyncTransferState(
+            active = true,
+            ruleName = "客户端更新",
+            fileName = fileName,
+            stage = "正在下载",
+            direction = TransferDirection.DOWNLOAD,
+            category = "应用更新",
+        )
+        appUpdateJob = viewModelScope.launch {
             try {
-                client.newCall(request).execute().use { response ->
-                    check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
-                    val input = response.body?.byteStream() ?: error("下载响应为空")
-                    input.use { source -> temp.outputStream().use { sink -> source.copyTo(sink) } }
-                }
-                val current = app.coordinator.packageInfo(app.packageName)
-                val downloaded = app.coordinator.archiveInfo(temp) ?: error("更新安装包无效或已损坏")
-                check(downloaded.packageName == app.packageName) { "更新包包名不匹配，已拒绝安装" }
-                check(app.coordinator.version(downloaded) > app.coordinator.version(current)) { "更新包版本不高于当前版本，已取消安装" }
-                val expectedSigners = app.coordinator.signers(current)
-                val downloadedSigners = app.coordinator.signers(downloaded)
-                check(expectedSigners.isNotEmpty() && downloadedSigners == expectedSigners) { "更新包签名与当前应用不一致，已拒绝安装" }
-                val size = temp.length()
-                val managedRoot = ManagedStorage.ensure(app)
-                if (managedRoot != null) {
-                    val dest = File(managedRoot, fileName)
-                    val part = File(managedRoot, "$fileName.part")
+                val (installUri, savedLabel) = runInterruptible(Dispatchers.IO) {
+                    val client = OkHttpClient.Builder().build()
+                    val request = Request.Builder().url(target.url).header("User-Agent", "MultiSync").build()
+                    val temp = File(app.cacheDir, "update-$ver-${System.currentTimeMillis()}.apk")
                     try {
-                        temp.inputStream().use { input -> part.outputStream().use { output -> input.copyTo(output) } }
-                        if (dest.exists()) dest.delete()
-                        check(part.renameTo(dest)) { "无法保存更新包到 ${ManagedStorage.label(dest)}" }
-                    } catch (e: Exception) {
-                        part.delete()
-                        throw e
+                        client.newCall(request).execute().use { response ->
+                            check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
+                            val body = response.body ?: error("下载响应为空")
+                            val totalBytes = body.contentLength().takeIf { it > 0 }
+                            val tracker = TransferTracker(TransferDirection.DOWNLOAD, fileName, totalBytes) { progress ->
+                                mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(
+                                    active = true,
+                                    stage = "下载中",
+                                    network = progress,
+                                )
+                            }
+                            tracker.start()
+                            body.byteStream().use { source ->
+                                temp.outputStream().use { sink ->
+                                    val buf = ByteArray(64 * 1024)
+                                    while (true) {
+                                        checkCancellation()
+                                        val n = source.read(buf)
+                                        if (n < 0) break
+                                        if (n == 0) continue
+                                        sink.write(buf, 0, n)
+                                        tracker.add(n.toLong())
+                                    }
+                                }
+                            }
+                            tracker.complete()
+                        }
+                        mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(stage = "校验安装包")
+                        val current = app.coordinator.packageInfo(app.packageName)
+                        val downloaded = app.coordinator.archiveInfo(temp) ?: error("更新安装包无效或已损坏")
+                        check(downloaded.packageName == app.packageName) { "更新包包名不匹配，已拒绝安装" }
+                        check(app.coordinator.version(downloaded) > app.coordinator.version(current)) { "更新包版本不高于当前版本，已取消安装" }
+                        val expectedSigners = app.coordinator.signers(current)
+                        val downloadedSigners = app.coordinator.signers(downloaded)
+                        check(expectedSigners.isNotEmpty() && downloadedSigners == expectedSigners) { "更新包签名与当前应用不一致，已拒绝安装" }
+                        val size = temp.length()
+                        val managedRoot = ManagedStorage.ensure(app)
+                        if (managedRoot != null) {
+                            val dest = File(managedRoot, fileName)
+                            val part = File(managedRoot, "$fileName.part")
+                            try {
+                                temp.inputStream().use { input -> part.outputStream().use { output -> input.copyTo(output) } }
+                                if (dest.exists()) dest.delete()
+                                check(part.renameTo(dest)) { "无法保存更新包到 ${ManagedStorage.label(dest)}" }
+                            } catch (e: Exception) {
+                                part.delete()
+                                throw e
+                            }
+                            runCatching {
+                                dao.addTransfer(
+                                    TransferRecord(
+                                        direction = "download",
+                                        name = fileName,
+                                        packageName = app.packageName,
+                                        versionName = target.latest,
+                                        size = size,
+                                        status = "success",
+                                        detail = Uri.fromFile(dest).toString(),
+                                    ),
+                                )
+                            }
+                            FileProvider.getUriForFile(app, app.packageName + ".fileprovider", dest) to ManagedStorage.label(dest)
+                        } else if (Build.VERSION.SDK_INT >= 29) {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/${ManagedStorage.FOLDER_NAME}")
+                                put(MediaStore.Downloads.IS_PENDING, 1)
+                            }
+                            val resolver = app.contentResolver
+                            val savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                ?: error("无法创建下载文件，请在「设置 → 文件访问权限」授权后重试")
+                            try {
+                                val output = resolver.openOutputStream(savedUri, "wt")
+                                    ?: error("无法写入 Download/${ManagedStorage.FOLDER_NAME}/$fileName")
+                                output.use { sink -> temp.inputStream().use { source -> source.copyTo(sink) } }
+                                values.clear()
+                                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                                resolver.update(savedUri, values, null, null)
+                            } catch (e: Exception) {
+                                runCatching { resolver.delete(savedUri, null, null) }
+                                throw e
+                            }
+                            runCatching {
+                                dao.addTransfer(
+                                    TransferRecord(
+                                        direction = "download",
+                                        name = fileName,
+                                        packageName = app.packageName,
+                                        versionName = target.latest,
+                                        size = size,
+                                        status = "success",
+                                        detail = savedUri.toString(),
+                                    ),
+                                )
+                            }
+                            savedUri to "Download/${ManagedStorage.FOLDER_NAME}/$fileName"
+                        } else {
+                            error("请先在「设置 → 文件访问权限」授权，再下载更新到 Download/${ManagedStorage.FOLDER_NAME}")
+                        }
+                    } finally {
+                        temp.delete()
                     }
-                    runCatching {
-                        dao.addTransfer(
-                            TransferRecord(
-                                direction = "download",
-                                name = fileName,
-                                packageName = app.packageName,
-                                versionName = target.latest,
-                                size = size,
-                                status = "success",
-                                detail = Uri.fromFile(dest).toString(),
-                            ),
-                        )
-                    }
-                    FileProvider.getUriForFile(app, app.packageName + ".fileprovider", dest) to ManagedStorage.label(dest)
-                } else if (Build.VERSION.SDK_INT >= 29) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/${ManagedStorage.FOLDER_NAME}")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
-                    }
-                    val resolver = app.contentResolver
-                    val savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: error("无法创建下载文件，请在「设置 → 文件访问权限」授权后重试")
-                    try {
-                        val output = resolver.openOutputStream(savedUri, "wt")
-                            ?: error("无法写入 Download/${ManagedStorage.FOLDER_NAME}/$fileName")
-                        output.use { sink -> temp.inputStream().use { source -> source.copyTo(sink) } }
-                        values.clear()
-                        values.put(MediaStore.Downloads.IS_PENDING, 0)
-                        resolver.update(savedUri, values, null, null)
-                    } catch (e: Exception) {
-                        runCatching { resolver.delete(savedUri, null, null) }
-                        throw e
-                    }
-                    runCatching {
-                        dao.addTransfer(
-                            TransferRecord(
-                                direction = "download",
-                                name = fileName,
-                                packageName = app.packageName,
-                                versionName = target.latest,
-                                size = size,
-                                status = "success",
-                                detail = savedUri.toString(),
-                            ),
-                        )
-                    }
-                    savedUri to "Download/${ManagedStorage.FOLDER_NAME}/$fileName"
-                } else {
-                    error("请先在「设置 → 文件访问权限」授权，再下载更新到 Download/${ManagedStorage.FOLDER_NAME}")
                 }
+                launchInstaller(installUri, fileName)
+                val doneMsg = "已下载到 $savedLabel，正在打开安装器…"
+                notify(doneMsg)
+                toast(doneMsg)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                val err = exception.message?.take(250) ?: "更新下载失败"
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        dao.addTransfer(TransferRecord(direction = "download", name = fileName, packageName = app.packageName, versionName = target.latest, status = "failed", detail = err))
+                    }
+                }
+                notify(err)
             } finally {
-                temp.delete()
+                mutableAppUpdateTransfer.value = SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新")
+                appUpdateJob = null
             }
         }
-        launchInstaller(installUri, fileName)
-        val doneMsg = "已下载到 $savedLabel，正在打开安装器…"
-        notify(doneMsg)
-        toast(doneMsg)
     }
 
     private fun fetchLatestRelease(): ReleaseInfo? {

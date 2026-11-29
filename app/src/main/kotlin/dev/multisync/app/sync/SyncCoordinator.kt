@@ -52,9 +52,20 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.encodeToString
 
-data class SyncTransferState(val active: Boolean = false, val ruleName: String = "", val fileName: String = "",
-    val fileIndex: Int = 0, val fileCount: Int = 0, val stage: String = "", val network: TransferProgress? = null, val error: String = "",
-    val manualDownload: Boolean = false, val scope: SyncScope = SyncScope.ALL)
+data class SyncTransferState(
+    val active: Boolean = false,
+    val ruleName: String = "",
+    val fileName: String = "",
+    val fileIndex: Int = 0,
+    val fileCount: Int = 0,
+    val stage: String = "",
+    val network: TransferProgress? = null,
+    val error: String = "",
+    val manualDownload: Boolean = false,
+    val scope: SyncScope = SyncScope.ALL,
+    val direction: TransferDirection = TransferDirection.UPLOAD,
+    val category: String = "",
+)
 
 data class SavedApk(val uri: String, val name: String)
 
@@ -123,9 +134,35 @@ class SyncCoordinator(private val application: SyncApplication) {
         syncCombinedTransfer(scope)
     }
 
-    private fun currentFile(scope: SyncScope, rule: String, file: String, index: Int = 1, count: Int = 1, manualDownload: Boolean = false) {
-        flowFor(scope).value = SyncTransferState(active = true, ruleName = rule, fileName = file, fileIndex = index, fileCount = count,
-            stage = "准备文件", manualDownload = manualDownload, scope = scope)
+    private fun currentFile(
+        scope: SyncScope,
+        rule: String,
+        file: String,
+        index: Int = 1,
+        count: Int = 1,
+        manualDownload: Boolean = false,
+        direction: TransferDirection = if (manualDownload) TransferDirection.DOWNLOAD else TransferDirection.UPLOAD,
+        category: String = "",
+    ) {
+        val resolvedCategory = category.ifBlank {
+            when {
+                manualDownload -> "软件安装包"
+                scope == SyncScope.BACKUPS -> "文件备份"
+                else -> "软件检查"
+            }
+        }
+        flowFor(scope).value = SyncTransferState(
+            active = true,
+            ruleName = rule,
+            fileName = file,
+            fileIndex = index,
+            fileCount = count,
+            stage = "准备文件",
+            manualDownload = manualDownload,
+            scope = scope,
+            direction = direction,
+            category = resolvedCategory,
+        )
         syncCombinedTransfer(scope)
     }
 
@@ -284,7 +321,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         val stats = RunStats()
         val currentSettings = application.settings.state.value
         if (currentSettings.baseUrl.isBlank()) { log("软件检查", "等待配置", "请先保存 OpenList 连接", runId = runId, scope = SyncScope.APPS); return@withLock true }
-        flowFor(SyncScope.APPS).value = SyncTransferState(active = true, ruleName = "软件检查", stage = "读取软件规则", scope = SyncScope.APPS)
+        flowFor(SyncScope.APPS).value = SyncTransferState(active = true, ruleName = "软件检查", stage = "读取软件规则", scope = SyncScope.APPS, direction = TransferDirection.UPLOAD, category = "软件检查")
         syncCombinedTransfer(SyncScope.APPS)
         var tunnel: SshOpenListTunnel? = null
         try {
@@ -342,7 +379,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         val stats = RunStats()
         val currentSettings = application.settings.state.value
         if (currentSettings.baseUrl.isBlank()) { log("文件备份", "等待配置", "请先保存 OpenList 连接", runId = runId, scope = SyncScope.BACKUPS); return@withLock true }
-        flowFor(SyncScope.BACKUPS).value = SyncTransferState(active = true, ruleName = "文件备份", stage = "读取备份规则", scope = SyncScope.BACKUPS)
+        flowFor(SyncScope.BACKUPS).value = SyncTransferState(active = true, ruleName = "文件备份", stage = "读取备份规则", scope = SyncScope.BACKUPS, direction = TransferDirection.UPLOAD, category = "文件备份")
         syncCombinedTransfer(SyncScope.BACKUPS)
         var tunnel: SshOpenListTunnel? = null
         try {
@@ -497,7 +534,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                 onUploadEvent = { st, message -> runBlocking { log(label, st, message, scope = SyncScope.APPS) } },
                 secureTunnel = tunnel != null)
             val root = remoteChildPath(normalizeRemoteDirectory(settings.softwareUploadPath), applicationFolderName(label))
-            currentFile(SyncScope.APPS, label, file.name)
+            currentFile(SyncScope.APPS, label, file.name, direction = TransferDirection.UPLOAD, category = "软件上传")
             runInterruptible(Dispatchers.IO) {
                 val hash = digest(file)
                 val named = namedApkPath(root, label, vn, vc)
@@ -520,6 +557,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             throw cancelled
         } catch (exception: Exception) {
             log(label, "上传失败", friendlyError(exception), "error", scope = SyncScope.APPS)
+            runCatching { dao.addTransfer(TransferRecord(direction = "upload", name = "$label $vn".trim(), packageName = pkg, versionName = vn, size = file.length(), status = "failed", detail = friendlyError(exception))) }
             throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
@@ -550,6 +588,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             throw cancelled
         } catch (exception: Exception) {
             log(resolvedRule.name, "上传失败", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+            runCatching { dao.addTransfer(TransferRecord(direction = "upload", name = resolvedRule.name, packageName = resolvedRule.packageName, status = "failed", detail = friendlyError(exception))) }
             throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
         "完成"
@@ -583,6 +622,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             throw cancelled
         } catch (exception: Exception) {
             log(named.name, "私有目录备份失败", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+            runCatching { dao.addTransfer(TransferRecord(direction = "upload", name = "${named.name}私有目录文件", packageName = named.packageName, status = "failed", detail = friendlyError(exception))) }
             throw exception
         } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
@@ -597,7 +637,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
         check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再下载私有目录" }
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
-        currentFile(SyncScope.APPS, rule.name, record.archiveName)
+        currentFile(SyncScope.APPS, rule.name, record.archiveName, direction = TransferDirection.DOWNLOAD, category = "私有目录")
         var tunnel: SshOpenListTunnel? = null
         val tempArchive = File.createTempFile("restore-private-", ".tar.gz", application.cacheDir)
         try {
@@ -671,7 +711,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                 return null
             }
         }
-        currentFile(SyncScope.APPS, rule.name, "打包私有目录")
+        currentFile(SyncScope.APPS, rule.name, "打包私有目录", direction = TransferDirection.UPLOAD, category = "私有目录")
         val packed = AppDataBackupManager.createArchive(
             context = application,
             packageName = rule.packageName,
@@ -682,7 +722,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             deviceName = deviceName,
         ) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
         try {
-            currentFile(SyncScope.APPS, rule.name, packed.archiveName)
+            currentFile(SyncScope.APPS, rule.name, packed.archiveName, direction = TransferDirection.UPLOAD, category = "私有目录")
             val archivePath = privateDataArchivePath(root, packed.archiveName)
             val record = PrivateDataRecord(
                 schema = 1,
@@ -823,7 +863,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         try {
             runInterruptible(Dispatchers.IO) {
                 check(StatFs(application.cacheDir.path).availableBytes > selected.size + 32L * 1024 * 1024) { "安装暂存空间不足" }
-                currentFile(SyncScope.APPS, rule.name, selected.apkPath.substringAfterLast('/'))
+                currentFile(SyncScope.APPS, rule.name, selected.apkPath.substringAfterLast('/'), direction = TransferDirection.DOWNLOAD, category = "软件更新")
                 runBlocking { log(rule.name, "下载更新", selected.versionName, runId = runId, scope = SyncScope.APPS) }
                 cloud.open(selected.apkPath).use { input -> apk.outputStream().use { output -> copyStream(input, output, selected.size) } }
                 runBlocking { log(rule.name, "校验安装包", runId = runId, scope = SyncScope.APPS) }
