@@ -166,7 +166,7 @@ object ConfigurationBackupCodec {
         require(ids.all { it.isNotBlank() && it.length <= 128 } && ids.distinct().size == ids.size) { "配置规则标识无效或重复" }
         backup.apps.forEach {
             validatePackageName(it.packageName)
-            require(it.name.isNotBlank() && it.name.length <= 160 && it.applicationName.length <= 160 && (it.publish || it.subscribe)) { "软件规则内容无效" }
+            require(it.name.isNotBlank() && it.name.length <= 160 && it.applicationName.length <= 160 && (it.publish || it.subscribe || it.backupPrivateData == true)) { "软件规则内容无效" }
             normalizeRemotePath(it.remotePath)
             require(it.legacyRemotePaths.size <= 20) { "软件规则历史目录过多" }
             it.legacyRemotePaths.forEach(::normalizeRemoteDirectory)

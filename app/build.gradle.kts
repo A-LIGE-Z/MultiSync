@@ -11,8 +11,8 @@ android {
         applicationId = providers.gradleProperty("qaApplicationId").getOrElse("dev.multisync.app")
         minSdk = 24
         targetSdk = 37
-        versionCode = 55
-        versionName = "0.1.54"
+        versionCode = 56
+        versionName = "0.1.55"
     }
     buildFeatures { compose = true }
     testOptions { unitTests.isIncludeAndroidResources = true }

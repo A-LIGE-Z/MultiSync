@@ -44,7 +44,11 @@ data class AppRule(
     val followUploadPath: Boolean = false,
     val applicationName: String = "",
     val legacyRemotePaths: List<String> = emptyList(),
+    val backupPrivateData: Boolean? = null,
 )
+
+fun AppRule.effectiveBackupPrivateData(defaultRule: AppRule?): Boolean =
+    backupPrivateData ?: (defaultRule?.backupPrivateData == true)
 
 @Serializable
 data class BackupRule(

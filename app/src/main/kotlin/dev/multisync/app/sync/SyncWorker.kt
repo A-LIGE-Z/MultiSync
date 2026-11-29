@@ -27,51 +27,102 @@ import dev.multisync.app.MainActivity
 class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     @OptIn(FlowPreview::class)
     override suspend fun doWork(): Result = coroutineScope {
-        setForeground(foregroundInfo())
+        val scope = inputData.getString("scope")?.let { runCatching { SyncScope.valueOf(it) }.getOrNull() } ?: SyncScope.ALL
+        setForeground(foregroundInfo(scope))
         val application = applicationContext as SyncApplication
-        val observer = launch { application.coordinator.transfer.sample(500L).collect { state -> setForeground(foregroundInfo(state)) } }
+        val sourceFlow = when (scope) {
+            SyncScope.APPS -> application.coordinator.appsTransfer
+            SyncScope.BACKUPS -> application.coordinator.backupsTransfer
+            SyncScope.ALL -> application.coordinator.transfer
+        }
+        val observer = launch { sourceFlow.sample(500L).collect { state -> setForeground(foregroundInfo(scope, state)) } }
         try {
-            val scope = inputData.getString("scope")?.let { runCatching { SyncScope.valueOf(it) }.getOrNull() } ?: SyncScope.ALL
             if (application.coordinator.run(scope)) Result.success()
             else if (runAttemptCount < 3) Result.retry() else Result.failure()
         } finally { observer.cancel() }
     }
 
-    private fun foregroundInfo(state: SyncTransferState? = null): ForegroundInfo {
+    private fun foregroundInfo(scope: SyncScope, state: SyncTransferState? = null): ForegroundInfo {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel("sync", "同步任务", NotificationManager.IMPORTANCE_LOW))
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(applicationContext, "sync") else Notification.Builder(applicationContext)
-        val notification = builder.setSmallIcon(R.drawable.ic_notification).setContentTitle("多端同步")
-            .setContentText(state?.let { "${it.stage} · ${it.fileName}" } ?: "正在检查软件更新和备份文件")
+        val title = when (scope) {
+            SyncScope.APPS -> "软件检查"
+            SyncScope.BACKUPS -> "文件备份检查"
+            SyncScope.ALL -> "多端同步"
+        }
+        val defaultText = when (scope) {
+            SyncScope.APPS -> "正在检查软件更新"
+            SyncScope.BACKUPS -> "正在检查备份文件"
+            SyncScope.ALL -> "正在检查软件更新和备份文件"
+        }
+        val notificationId = if (scope == SyncScope.BACKUPS) 1003 else 1001
+        val notification = builder.setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
+            .setContentText(state?.takeIf { it.active }?.let { listOf(it.stage, it.fileName).filter(String::isNotBlank).joinToString(" · ") } ?: defaultText)
             .setProgress(100, state?.network?.fraction?.let { (it * 100).toInt() } ?: 0, state?.network?.fraction == null)
-            .setContentIntent(PendingIntent.getActivity(applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(PendingIntent.getActivity(applicationContext, notificationId, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
             .setOnlyAlertOnce(true).setOngoing(true).build()
-        return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else ForegroundInfo(1001, notification)
+        return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        else ForegroundInfo(notificationId, notification)
     }
 }
 
 object SyncScheduler {
+    private const val LEGACY_PERIODIC = "periodic-sync"
+    private const val PERIODIC_APPS = "periodic-sync-apps"
+    private const val PERIODIC_BACKUPS = "periodic-sync-backups"
+    private const val MANUAL_ALL = "manual-sync"
+    private const val MANUAL_APPS = "manual-sync-apps"
+    private const val MANUAL_BACKUPS = "manual-sync-backups"
+
     private fun constraints(settings: Settings): Constraints = Constraints.Builder()
         .setRequiredNetworkType(if (settings.unmeteredOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build()
 
-    fun schedule(context: Context, settings: Settings) {
-        if (settings.baseUrl.isBlank()) { WorkManager.getInstance(context).cancelUniqueWork("periodic-sync"); return }
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(settings.intervalMinutes.coerceAtLeast(15), TimeUnit.MINUTES)
-            .setConstraints(constraints(settings)).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork("periodic-sync", ExistingPeriodicWorkPolicy.UPDATE, request)
+    private fun manualWorkName(scope: SyncScope): String = when (scope) {
+        SyncScope.APPS -> MANUAL_APPS
+        SyncScope.BACKUPS -> MANUAL_BACKUPS
+        SyncScope.ALL -> MANUAL_ALL
     }
 
-    fun cancelNow(context: Context) {
-        WorkManager.getInstance(context).cancelUniqueWork("manual-sync")
+    fun schedule(context: Context, settings: Settings) {
+        val manager = WorkManager.getInstance(context)
+        manager.cancelUniqueWork(LEGACY_PERIODIC)
+        if (settings.baseUrl.isBlank()) {
+            manager.cancelUniqueWork(PERIODIC_APPS)
+            manager.cancelUniqueWork(PERIODIC_BACKUPS)
+            return
+        }
+        val interval = settings.intervalMinutes.coerceAtLeast(15)
+        val constraint = constraints(settings)
+        listOf(PERIODIC_APPS to SyncScope.APPS, PERIODIC_BACKUPS to SyncScope.BACKUPS).forEach { (name, scope) ->
+            val request = PeriodicWorkRequestBuilder<SyncWorker>(interval, TimeUnit.MINUTES)
+                .setInputData(workDataOf("scope" to scope.name))
+                .setConstraints(constraint)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                .build()
+            manager.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE, request)
+        }
+    }
+
+    fun cancelNow(context: Context, scope: SyncScope = SyncScope.ALL) {
+        val manager = WorkManager.getInstance(context)
+        when (scope) {
+            SyncScope.APPS -> manager.cancelUniqueWork(MANUAL_APPS)
+            SyncScope.BACKUPS -> manager.cancelUniqueWork(MANUAL_BACKUPS)
+            SyncScope.ALL -> {
+                manager.cancelUniqueWork(MANUAL_ALL)
+                manager.cancelUniqueWork(MANUAL_APPS)
+                manager.cancelUniqueWork(MANUAL_BACKUPS)
+            }
+        }
     }
 
     fun now(context: Context, settings: Settings, scope: SyncScope = SyncScope.ALL) {
-        // Manual "check now" should run on any network (incl. mobile data / local OpenList) and replace any stuck queued work.
+        // Software check and file backup check run in independent WorkManager queues so they never cancel each other.
         val request = OneTimeWorkRequestBuilder<SyncWorker>().setInputData(workDataOf("scope" to scope.name))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-        WorkManager.getInstance(context).enqueueUniqueWork("manual-sync", ExistingWorkPolicy.REPLACE, request)
+        WorkManager.getInstance(context).enqueueUniqueWork(manualWorkName(scope), ExistingWorkPolicy.REPLACE, request)
     }
 }
 
@@ -89,7 +140,7 @@ class PackageChangeReceiver : BroadcastReceiver() {
                     it.kind == "app" && runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }
                         .getOrNull()?.let { rule -> rule.enabled && rule.packageName == changed } == true
                 }
-                if (matches) SyncScheduler.now(context, application.settings.state.value)
+                if (matches) SyncScheduler.now(context, application.settings.state.value, SyncScope.APPS)
             } finally { pending.finish() }
         }
     }

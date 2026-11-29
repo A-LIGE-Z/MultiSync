@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
-internal fun TransferCard(state: SyncTransferState, cancel: (() -> Unit)? = null) {
+internal fun TransferCard(state: SyncTransferState, cancel: (() -> Unit)? = null, cancelLabel: String = "取消下载") {
     val locale = LocalConfiguration.current.locales[0]
     val progress = state.network
     val color = if (state.error.isNotBlank() || progress?.phase == TransferPhase.FAILED) Color(0xFFD95454) else MiuixTheme.colorScheme.primary
@@ -58,7 +58,7 @@ internal fun TransferCard(state: SyncTransferState, cancel: (() -> Unit)? = null
         }
         if (cancel != null) {
             Spacer(Modifier.height(8.dp))
-            ActionButton("取消下载", cancel, Modifier.fillMaxWidth(), primary = false)
+            ActionButton(cancelLabel, cancel, Modifier.fillMaxWidth(), primary = false)
         }
     }
 }

@@ -38,7 +38,6 @@ import dev.multisync.app.data.PreparedConfiguration
 import dev.multisync.app.data.hasLocalNetworkAccess
 import dev.multisync.app.data.needsLocalNetwork
 import dev.multisync.app.sync.RootShell
-import dev.multisync.app.sync.AppDataBackupManager
 import dev.multisync.app.sync.SyncScheduler
 import dev.multisync.app.sync.SyncScope
 import dev.multisync.core.*
@@ -105,6 +104,16 @@ data class BackupApk(val path: String, val packageName: String, val label: Strin
 
 data class FileDownloadState(val active: Boolean = false, val status: String = "", val error: String = "",
     val done: Long = 0, val total: Long = 0, val savedPath: String = "")
+
+data class PrivateDataState(
+    val packageName: String = "",
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val busy: Boolean = false,
+    val error: String = "",
+    val backups: List<RemotePrivateDataBackup> = emptyList(),
+    val problems: List<CatalogProblem> = emptyList(),
+)
 
 private fun sanitizeFileName(name: String): String =
     name.trim().map { if (it.isISOControl() || it in "/\\<>:\"|?*") '_' else it }.joinToString("")
@@ -192,6 +201,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingApk: CatalogRelease? = null
     private var pendingApkConnection: String = ""
     val transfer = app.coordinator.transfer
+    val appsTransfer = app.coordinator.appsTransfer
+    val backupsTransfer = app.coordinator.backupsTransfer
     private val mutableFileAccess = MutableStateFlow(hasDeviceFileAccess(app))
     private val mutableLocalNetworkAccess = MutableStateFlow(hasLocalNetworkAccess(app))
     val localNetworkAccess = mutableLocalNetworkAccess.asStateFlow()
@@ -238,6 +249,11 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     val appsError = mutableAppsError.asStateFlow()
     private var appsJob: Job? = null
     val settings = app.settings.state
+    val defaultAppRule = app.settings.defaultAppRuleState
+    private val mutablePrivateData = MutableStateFlow(PrivateDataState())
+    val privateData = mutablePrivateData.asStateFlow()
+    private var privateDataJob: Job? = null
+    @Volatile private var privateDataGeneration = 0L
     val logs = dao.observeLogs().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = dao.observeTransfers().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val rules = dao.observeRules().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -284,6 +300,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableBackupApks = MutableStateFlow<List<BackupApk>>(emptyList())
     val backupApks = mutableBackupApks.asStateFlow()
     private var backupApkJob: Job? = null
+    private val mutableAppsSyncRunning = MutableStateFlow(false)
+    val appsSyncRunning = mutableAppsSyncRunning.asStateFlow()
+    private val mutableBackupsSyncRunning = MutableStateFlow(false)
+    val backupsSyncRunning = mutableBackupsSyncRunning.asStateFlow()
     private val mutableSyncRunning = MutableStateFlow(false)
     val syncRunning = mutableSyncRunning.asStateFlow()
     private var versionsJob: Job? = null
@@ -305,14 +325,27 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            var wasActive = transfer.value.active
-            transfer.map { it.active }.distinctUntilChanged().collect { active ->
-                if (active) mutableSyncRunning.value = true
-                if (wasActive && !active) {
-                    mutableSyncRunning.value = false
+            var wasAppsActive = appsTransfer.value.active
+            appsTransfer.map { it.active }.distinctUntilChanged().collect { active ->
+                if (active) mutableAppsSyncRunning.value = true
+                if (wasAppsActive && !active) {
+                    mutableAppsSyncRunning.value = false
                     if (versionsRequested) loadRemoteVersions(force = true, silent = true)
                 }
-                wasActive = active
+                mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
+                wasAppsActive = active
+            }
+        }
+        viewModelScope.launch {
+            var wasBackupsActive = backupsTransfer.value.active
+            backupsTransfer.map { it.active }.distinctUntilChanged().collect { active ->
+                if (active) mutableBackupsSyncRunning.value = true
+                if (wasBackupsActive && !active) {
+                    mutableBackupsSyncRunning.value = false
+                    if (settings.value.baseUrl.isNotBlank()) loadArchivedFiles(force = true, silent = true)
+                }
+                mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
+                wasBackupsActive = active
             }
         }
         // Keep backup-folder APK list in sync with rule changes (avoid stale entries from old folders).
@@ -1024,25 +1057,94 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         notify("已按默认规则添加：$label")
     }
 
-    fun appBackupFiles(packageName: String): List<File> = AppDataBackupManager.list(app, packageName)
-
-    fun backupAppData(installed: InstalledApp) = action {
-        val info = app.coordinator.packageInfo(installed.packageName)
-        val out = withContext(Dispatchers.IO) {
-            AppDataBackupManager.backup(app, installed.packageName, installed.label, info.versionName.orEmpty(),
-                app.coordinator.version(info), info.applicationInfo?.uid ?: 0, info.applicationInfo?.sourceDir)
+    fun loadPrivateDataBackups(rule: AppRule, force: Boolean = true) {
+        if (!force && mutablePrivateData.value.packageName == rule.packageName &&
+            (privateDataJob?.isActive == true || (mutablePrivateData.value.loaded && mutablePrivateData.value.error.isBlank()))) return
+        privateDataJob?.cancel()
+        val generation = ++privateDataGeneration
+        val connection = settings.value
+        val previousBackups = if (mutablePrivateData.value.packageName == rule.packageName) mutablePrivateData.value.backups else emptyList()
+        mutablePrivateData.value = PrivateDataState(packageName = rule.packageName, loading = true, loaded = previousBackups.isNotEmpty(), backups = previousBackups)
+        privateDataJob = viewModelScope.launch {
+            try {
+                require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接，再查看远端私有目录文件" }
+                val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
+                    .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
+                val dirs = (listOf(currentPath, rule.remotePath) + rule.legacyRemotePaths).filter(String::isNotBlank).distinct()
+                val result = withTimeoutOrNull(70_000) { runInterruptible(Dispatchers.IO) {
+                    val credentials = app.settings.connectionSnapshot()
+                    check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请刷新重试" }
+                    check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问后重试" }
+                    val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
+                    try {
+                        val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
+                        RemotePrivateDataCatalog(cloud).read(dirs, rule.packageName)
+                    } finally { tunnel?.close() }
+                } }
+                if (generation != privateDataGeneration) return@launch
+                if (result == null) {
+                    mutablePrivateData.value = mutablePrivateData.value.copy(loading = false, error = "读取超时（网络较慢），请刷新重试")
+                    return@launch
+                }
+                mutablePrivateData.value = PrivateDataState(
+                    packageName = rule.packageName,
+                    loading = false,
+                    loaded = true,
+                    backups = result.first,
+                    problems = result.second,
+                )
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (exception: Exception) {
+                if (generation == privateDataGeneration) {
+                    mutablePrivateData.value = mutablePrivateData.value.copy(
+                        loading = false,
+                        error = exception.message?.take(250) ?: "读取私有目录文件失败",
+                    )
+                }
+            }
         }
-        toast("已备份：${out.name}")
     }
 
-    fun restoreAppData(installed: InstalledApp, zip: File) = action {
-        withContext(Dispatchers.IO) { AppDataBackupManager.restore(app, zip) }
-        toast("已恢复：${installed.label}，可重新打开应用")
+    fun backupPrivateData(rule: AppRule) {
+        if (mutablePrivateData.value.busy) return
+        mutablePrivateData.value = mutablePrivateData.value.copy(busy = true, error = "")
+        viewModelScope.launch {
+            try {
+                val record = withContext(Dispatchers.IO) { app.coordinator.backupPrivateDataNow(rule) }
+                toast("已上传私有目录：${record.archiveName}")
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
+                loadPrivateDataBackups(rule, force = true)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (exception: Exception) {
+                val msg = exception.message?.take(250) ?: "备份私有目录失败"
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false, error = msg)
+                notify(msg)
+            }
+        }
+    }
+
+    fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup) {
+        if (mutablePrivateData.value.busy) return
+        mutablePrivateData.value = mutablePrivateData.value.copy(busy = true, error = "")
+        viewModelScope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) { app.coordinator.downloadAndRestorePrivateData(rule, backup) }
+                toast("已恢复 ${rule.name} 私有目录（${restored.sections.joinToString("/")}），可重新打开应用")
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (exception: Exception) {
+                val msg = exception.message?.take(250) ?: "恢复私有目录失败"
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false, error = msg)
+                notify(msg)
+            }
+        }
     }
 
     fun saveApp(rule: AppRule, onSaved: () -> Unit) = action {
         validatePackageName(rule.packageName.trim())
-        require(rule.publish || rule.subscribe) { "请至少选择发布或订阅" }
+        require(rule.publish || rule.subscribe || rule.effectiveBackupPrivateData(app.settings.defaultAppRule())) { "请至少选择发布、订阅或私有目录备份" }
         require(rule.packageName != app.packageName) { "首版不支持同步客户端自身更新" }
         val info = withContext(Dispatchers.IO) { app.coordinator.packageInfo(rule.packageName.trim()) }
         val signers = app.coordinator.signers(info)
@@ -1222,9 +1324,25 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelSync() {
-        SyncScheduler.cancelNow(app)
+        SyncScheduler.cancelNow(app, SyncScope.ALL)
+        mutableAppsSyncRunning.value = false
+        mutableBackupsSyncRunning.value = false
         mutableSyncRunning.value = false
         notify("已取消当前任务")
+    }
+
+    fun cancelAppsSync() {
+        SyncScheduler.cancelNow(app, SyncScope.APPS)
+        mutableAppsSyncRunning.value = false
+        mutableSyncRunning.value = mutableBackupsSyncRunning.value
+        notify("已取消软件检查任务")
+    }
+
+    fun cancelBackupsSync() {
+        SyncScheduler.cancelNow(app, SyncScope.BACKUPS)
+        mutableBackupsSyncRunning.value = false
+        mutableSyncRunning.value = mutableAppsSyncRunning.value
+        notify("已取消文件备份检查任务")
     }
 
     fun syncNow() = scheduleSync(SyncScope.ALL)
@@ -1233,7 +1351,15 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private fun scheduleSync(scope: SyncScope) {
         if (settings.value.baseUrl.isBlank()) { notify("请先在设置页保存连接"); return }
         SyncScheduler.now(app, settings.value, scope)
-        mutableSyncRunning.value = true
+        when (scope) {
+            SyncScope.APPS -> mutableAppsSyncRunning.value = true
+            SyncScope.BACKUPS -> mutableBackupsSyncRunning.value = true
+            SyncScope.ALL -> {
+                mutableAppsSyncRunning.value = true
+                mutableBackupsSyncRunning.value = true
+            }
+        }
+        mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
         notify(when (scope) {
             SyncScope.APPS -> "软件检查已加入队列，将按网络条件执行"
             SyncScope.BACKUPS -> "文件备份检查已加入队列，将按网络条件执行"

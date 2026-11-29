@@ -25,7 +25,7 @@ class SyncApplication : Application() {
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             val cancel = java.io.File(cacheDir, "cancel-manual-sync")
             if (cancel.isFile) {
-                androidx.work.WorkManager.getInstance(this).cancelUniqueWork("manual-sync")
+                SyncScheduler.cancelNow(this)
                 cancel.delete()
             }
             val pending = java.io.File(cacheDir, "pending-ssh-import.json")

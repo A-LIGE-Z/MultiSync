@@ -63,6 +63,7 @@ enum class SyncScope { ALL, APPS, BACKUPS }
 private class RunStats {
     val softwareChecked = java.util.concurrent.atomic.AtomicInteger(0)
     val softwareUpdated = java.util.concurrent.atomic.AtomicInteger(0)
+    val privateDataBackedUp = java.util.concurrent.atomic.AtomicInteger(0)
     val filesFound = java.util.concurrent.atomic.AtomicInteger(0)
     val filesUploaded = java.util.concurrent.atomic.AtomicInteger(0)
     val foldersFound = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -71,30 +72,72 @@ private class RunStats {
 
 class SyncCoordinator(private val application: SyncApplication) {
     private val dao get() = application.database.dao()
-    private val mutex = Mutex()
-    private var runStats = RunStats()
-    private var currentRunId = 0L
+    private val appsMutex = Mutex()
+    private val backupsMutex = Mutex()
+    private val runIdGenerator = java.util.concurrent.atomic.AtomicLong(0L)
     private val mutableStatus = MutableStateFlow("就绪")
     val status = mutableStatus.asStateFlow()
+    private val mutableAppsTransfer = MutableStateFlow(SyncTransferState(scope = SyncScope.APPS))
+    val appsTransfer = mutableAppsTransfer.asStateFlow()
+    private val mutableBackupsTransfer = MutableStateFlow(SyncTransferState(scope = SyncScope.BACKUPS))
+    val backupsTransfer = mutableBackupsTransfer.asStateFlow()
     private val mutableTransfer = MutableStateFlow(SyncTransferState())
     val transfer = mutableTransfer.asStateFlow()
     private val storage = BackupStorage(application)
 
+    private fun nextRunId(): Long {
+        while (true) {
+            val prev = runIdGenerator.get()
+            val next = maxOf(System.currentTimeMillis(), prev + 1)
+            if (runIdGenerator.compareAndSet(prev, next)) return next
+        }
+    }
+
     internal suspend fun <T> withConfigurationLock(block: suspend () -> T): T {
-        check(mutex.tryLock()) { "同步任务正在运行，请完成后再备份或导入配置" }
-        return try { block() } finally { mutex.unlock() }
+        check(appsMutex.tryLock()) { "同步任务正在运行，请完成后再备份或导入配置" }
+        if (!backupsMutex.tryLock()) {
+            appsMutex.unlock()
+            error("同步任务正在运行，请完成后再备份或导入配置")
+        }
+        return try { block() } finally {
+            backupsMutex.unlock()
+            appsMutex.unlock()
+        }
     }
 
-    private fun currentFile(rule: String, file: String, index: Int = 1, count: Int = 1, manualDownload: Boolean = false) {
-        mutableTransfer.value = SyncTransferState(active = true, ruleName = rule, fileName = file, fileIndex = index, fileCount = count, stage = "准备文件", manualDownload = manualDownload, scope = mutableTransfer.value.scope)
+    private fun flowFor(scope: SyncScope): MutableStateFlow<SyncTransferState> =
+        if (scope == SyncScope.BACKUPS) mutableBackupsTransfer else mutableAppsTransfer
+
+    private fun syncCombinedTransfer(preferred: SyncScope) {
+        val primary = flowFor(preferred).value
+        val other = if (preferred == SyncScope.BACKUPS) mutableAppsTransfer.value else mutableBackupsTransfer.value
+        mutableTransfer.value = when {
+            primary.active -> primary
+            other.active -> other
+            else -> primary
+        }
     }
-    private fun setStage(stage: String) { mutableTransfer.update { if (it.active) it.copy(stage = stage) else it } }
+
+    private fun updateTransfer(scope: SyncScope, transform: (SyncTransferState) -> SyncTransferState) {
+        flowFor(scope).update { transform(it).copy(scope = scope) }
+        syncCombinedTransfer(scope)
+    }
+
+    private fun currentFile(scope: SyncScope, rule: String, file: String, index: Int = 1, count: Int = 1, manualDownload: Boolean = false) {
+        flowFor(scope).value = SyncTransferState(active = true, ruleName = rule, fileName = file, fileIndex = index, fileCount = count,
+            stage = "准备文件", manualDownload = manualDownload, scope = scope)
+        syncCombinedTransfer(scope)
+    }
+
+    private fun setStage(scope: SyncScope, stage: String) {
+        updateTransfer(scope) { if (it.active) it.copy(stage = stage) else it }
+    }
 
 
-    suspend fun downloadApk(record: CatalogRelease, destination: Uri, connection: String): SavedApk = mutex.withLock {
+    suspend fun downloadApk(record: CatalogRelease, destination: Uri, connection: String): SavedApk = appsMutex.withLock {
         val release = record.release
         val name = apkFileName(release.label, release.versionName, release.versionCode)
-        currentFile(release.label, name, manualDownload = true)
+        currentFile(SyncScope.APPS, release.label, name, manualDownload = true)
         val saved = AtomicBoolean(false)
         val downloadJob = currentCoroutineContext().job
         val calls = ConcurrentHashMap.newKeySet<Call>()
@@ -113,7 +156,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                         check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再下载" }
                         check(release.size > 0 && StatFs(application.cacheDir.path).availableBytes - 32L * 1024 * 1024 >= release.size) { "APK 暂存空间不足" }
                         if (settings.sshEnabled) {
-                            runBlocking { log(release.label, "连接下载通道") }
+                            runBlocking { log(release.label, "连接下载通道", scope = SyncScope.APPS) }
                             tunnel = SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl)
                         }
                         val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(120, TimeUnit.SECONDS)
@@ -133,8 +176,8 @@ class SyncCoordinator(private val application: SyncApplication) {
                         }
                         var attempts = 0
                         while (true) try {
-                            cloud.downloadVerifiedApk(record, temporary, progress = ::networkProgress,
-                            stage = { stage -> runBlocking { log(release.label, stage) } }, validateApk = { apk, expected ->
+                            cloud.downloadVerifiedApk(record, temporary, progress = { networkProgress(SyncScope.APPS, it) },
+                            stage = { stage -> runBlocking { log(release.label, stage, scope = SyncScope.APPS) } }, validateApk = { apk, expected ->
                                 validate(apk, expected)
                             })
                             break
@@ -142,30 +185,30 @@ class SyncCoordinator(private val application: SyncApplication) {
                             downloadJob.ensureActive()
                             checkCancellation()
                             if (++attempts >= 3) throw network
-                            runBlocking { log(release.label, "连接中断，重试下载", "第 ${attempts + 1} 次尝试") }
+                            runBlocking { log(release.label, "连接中断，重试下载", "第 ${attempts + 1} 次尝试", scope = SyncScope.APPS) }
                             Thread.sleep(attempts * 1000L)
                         }
                         checkCancellation()
-                        runBlocking { log(release.label, "保存安装包") }
+                        runBlocking { log(release.label, "保存安装包", scope = SyncScope.APPS) }
                         openDestinationOutput(destination).use { output ->
                             temporary.inputStream().use { input -> copyStream(input, output, release.size) }
                         }
-                        runBlocking { log(release.label, "校验保存文件") }
+                        runBlocking { log(release.label, "校验保存文件", scope = SyncScope.APPS) }
                         openDestinationInput(destination).use { input ->
                             check(digest(input) == FileDigest(release.sha256, release.size)) { "保存文件校验失败，请重新下载" }
                         }
                         saved.set(true)
                         val displayName = destinationDisplayName(destination, name)
-                        runBlocking { log(release.label, "下载已完成", "$displayName · 安装包与保存文件均已校验", "success") }
+                        runBlocking { log(release.label, "下载已完成", "$displayName · 安装包与保存文件均已校验", "success", scope = SyncScope.APPS) }
                         SavedApk(destination.toString(), displayName)
                     }
                 } finally { cancellation.cancel() }
             }
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { log(release.label, "下载已取消", "已停止手动下载") }
+            withContext(NonCancellable) { log(release.label, "下载已取消", "已停止手动下载", scope = SyncScope.APPS) }
             throw cancelled
         } catch (exception: Exception) {
-            log(release.label, "下载失败", friendlyError(exception), "error")
+            log(release.label, "下载失败", friendlyError(exception), "error", scope = SyncScope.APPS)
             throw exception
         } finally {
             withContext(NonCancellable) {
@@ -173,7 +216,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                 tunnel?.close()
                 temporary.delete()
                 if (!saved.get()) withContext(Dispatchers.IO) { discardIncompleteApk(destination) }
-                mutableTransfer.update { it.copy(active = false) }
+                updateTransfer(SyncScope.APPS) { it.copy(active = false) }
             }
         }
     }
@@ -205,7 +248,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             }
         }.getOrNull().orEmpty().ifBlank { fallback }
 
-    private fun networkProgress(progress: TransferProgress) = mutableTransfer.update { current ->
+    private fun networkProgress(scope: SyncScope, progress: TransferProgress) = updateTransfer(scope) { current ->
         val action = if (progress.direction == TransferDirection.UPLOAD) "上传" else if (current.stage.contains("校验")) "下载校验" else "下载"
         val stage = when (progress.phase) {
             TransferPhase.WAITING -> if (progress.storagePercent != null) "等待网盘写入完成" else "等待服务器确认"
@@ -217,79 +260,128 @@ class SyncCoordinator(private val application: SyncApplication) {
         current.copy(active = true, network = progress, stage = stage)
     }
 
-    suspend fun log(name: String, stage: String, message: String = "", level: String = "info") {
+    suspend fun log(name: String, stage: String, message: String = "", level: String = "info", runId: Long = 0L, scope: SyncScope? = null) {
         mutableStatus.value = if (name.isBlank()) stage else "$name · $stage"
-        mutableTransfer.update { it.copy(stage = stage, error = if (level == "error") message.ifBlank { stage } else it.error) }
-        dao.addLog(TaskLog(ruleName = name, stage = stage, message = message, level = level, runId = currentRunId))
+        if (scope != null) {
+            updateTransfer(scope) { it.copy(stage = stage, error = if (level == "error") message.ifBlank { stage } else it.error) }
+        }
+        dao.addLog(TaskLog(ruleName = name, stage = stage, message = message, level = level, runId = runId))
         dao.trimLogs()
     }
 
-    suspend fun run(scope: SyncScope = SyncScope.ALL): Boolean = mutex.withLock {
-        val settings = application.settings.state.value
-        if (settings.baseUrl.isBlank()) { log("", "等待配置", "请先保存 OpenList 连接"); return@withLock true }
-        mutableTransfer.value = SyncTransferState(active = true, stage = "读取同步规则", scope = scope)
-        runStats = RunStats()
-        currentRunId = System.currentTimeMillis()
+    suspend fun run(scope: SyncScope = SyncScope.ALL): Boolean = when (scope) {
+        SyncScope.APPS -> runApps()
+        SyncScope.BACKUPS -> runBackups()
+        SyncScope.ALL -> {
+            val appsOk = runApps()
+            val backupsOk = runBackups()
+            appsOk && backupsOk
+        }
+    }
+
+    suspend fun runApps(): Boolean = appsMutex.withLock {
+        val runId = nextRunId()
+        val stats = RunStats()
+        val currentSettings = application.settings.state.value
+        if (currentSettings.baseUrl.isBlank()) { log("软件检查", "等待配置", "请先保存 OpenList 连接", runId = runId, scope = SyncScope.APPS); return@withLock true }
+        flowFor(SyncScope.APPS).value = SyncTransferState(active = true, ruleName = "软件检查", stage = "读取软件规则", scope = SyncScope.APPS)
+        syncCombinedTransfer(SyncScope.APPS)
         var tunnel: SshOpenListTunnel? = null
         try {
             val credentials = application.settings.connectionSnapshot()
             val settings = credentials.settings
             check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再使用 SSH 或局域网同步" }
             if (settings.sshEnabled) {
-                log("连接", "连接加密上传通道")
+                log("连接", "连接加密上传通道", runId = runId, scope = SyncScope.APPS)
                 tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) }
-                log("连接", "上传通道已连接", "服务器主机密钥已核验")
+                log("连接", "上传通道已连接", "服务器主机密钥已核验", runId = runId, scope = SyncScope.APPS)
             }
             val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password, tunnel != null || settings.allowHttp,
-                onTransfer = ::networkProgress, preferOpenListUpload = true,
-                onUploadEvent = { stage, message -> runBlocking { log(mutableTransfer.value.ruleName, stage, message) }; mutableTransfer.update { it.copy(stage = stage) } },
+                onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
+                onUploadEvent = { stage, message -> runBlocking { log(mutableAppsTransfer.value.ruleName, stage, message, runId = runId, scope = SyncScope.APPS) } },
                 secureTunnel = tunnel != null)
-            val failuresFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-            // Keep rule execution sequential on the shared WebDavClient/OpenListUploader so chunk batch cleanup
-            // and transfer progress state never collide across rules.
-            val scopedRules = dao.rules().filter { e -> when (scope) {
-                SyncScope.ALL -> true
-                SyncScope.APPS -> e.kind == "app"
-                SyncScope.BACKUPS -> e.kind == "backup"
-            } }
-            for (entity in scopedRules) {
-                var name = "规则"
+            var failures = false
+            val defaultRule = application.settings.defaultAppRule()
+            val appRules = dao.rules().filter { it.kind == "app" }
+            for (entity in appRules) {
+                var name = "软件规则"
                 try {
-                    when (entity.kind) {
-                        "app" -> {
-                            val rule = SyncJson.decodeFromString<AppRule>(entity.payload)
-                            name = rule.name
-                            if (rule.enabled) {
-                                runStats.softwareChecked.incrementAndGet()
-                                val label = packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
-                                val named = rule.copy(applicationName = label)
-                                val path = appUploadPath(named, settings.softwareUploadPath)
-                                syncApp(named.copy(remotePath = path), cloud, settings.deviceId,
-                                    listOf(path),
-                                    (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank))
-                            }
+                    val rule = SyncJson.decodeFromString<AppRule>(entity.payload)
+                    name = rule.name
+                    if (rule.enabled) {
+                        stats.softwareChecked.incrementAndGet()
+                        val label = packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                        val named = rule.copy(applicationName = label)
+                        val path = appUploadPath(named, settings.softwareUploadPath)
+                        val resolvedRule = named.copy(remotePath = path)
+                        if (resolvedRule.publish || resolvedRule.subscribe) {
+                            syncApp(resolvedRule, cloud, settings.deviceId,
+                                listOf(path),
+                                (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank),
+                                stats, runId)
                         }
-                        "backup" -> {
-                            val rule = SyncJson.decodeFromString<BackupRule>(entity.payload)
-                            name = rule.name
-                            if (rule.enabled) { currentFile(rule.name, "扫描备份目录", 0, 0); syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId) }
+                        if (resolvedRule.effectiveBackupPrivateData(defaultRule)) {
+                            syncPrivateData(resolvedRule, cloud, settings.deviceId, settings.deviceName, stats, runId)
                         }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (exception: Exception) { failuresFlag.set(true); log(name, "需处理", friendlyError(exception), "error") }
+                catch (exception: Exception) { failures = true; log(name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS) }
             }
-            val failures = failuresFlag.get()
-            val st = runStats
-            log("", "本轮汇总",
-                "检查软件 ${st.softwareChecked.get()} 个 · 更新软件 ${st.softwareUpdated.get()} 个 · 发现文件夹 ${st.foldersFound.size} 个、文件 ${st.filesFound.get()} 个 · 上传文件夹 ${st.foldersUploaded.size} 个、文件 ${st.filesUploaded.get()} 个", "info")
-            log("", if (failures) "本轮完成，部分任务待重试" else "本轮检查完成", level = if (failures) "error" else "success")
+            val privateSuffix = if (stats.privateDataBackedUp.get() > 0) " · 私有目录备份 ${stats.privateDataBackedUp.get()} 个" else ""
+            log("软件检查", "本轮汇总",
+                "检查软件 ${stats.softwareChecked.get()} 个 · 更新软件 ${stats.softwareUpdated.get()} 个$privateSuffix", "info", runId = runId, scope = SyncScope.APPS)
+            log("软件检查", if (failures) "软件检查完成，部分任务待重试" else "软件检查完成", level = if (failures) "error" else "success", runId = runId, scope = SyncScope.APPS)
             !failures
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (exception: Exception) { log("连接", "需处理", friendlyError(exception), "error"); false }
-        finally { tunnel?.close(); mutableTransfer.update { it.copy(active = false) }; currentRunId = 0L }
+        catch (exception: Exception) { log("软件检查", "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS); false }
+        finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
 
-    private suspend fun syncBackup(rule: BackupRule, cloud: WebDavClient, deviceId: String) {
+    suspend fun runBackups(): Boolean = backupsMutex.withLock {
+        val runId = nextRunId()
+        val stats = RunStats()
+        val currentSettings = application.settings.state.value
+        if (currentSettings.baseUrl.isBlank()) { log("文件备份", "等待配置", "请先保存 OpenList 连接", runId = runId, scope = SyncScope.BACKUPS); return@withLock true }
+        flowFor(SyncScope.BACKUPS).value = SyncTransferState(active = true, ruleName = "文件备份", stage = "读取备份规则", scope = SyncScope.BACKUPS)
+        syncCombinedTransfer(SyncScope.BACKUPS)
+        var tunnel: SshOpenListTunnel? = null
+        try {
+            val credentials = application.settings.connectionSnapshot()
+            val settings = credentials.settings
+            check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再使用 SSH 或局域网同步" }
+            if (settings.sshEnabled) {
+                log("连接", "连接加密上传通道", runId = runId, scope = SyncScope.BACKUPS)
+                tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) }
+                log("连接", "上传通道已连接", "服务器主机密钥已核验", runId = runId, scope = SyncScope.BACKUPS)
+            }
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password, tunnel != null || settings.allowHttp,
+                onTransfer = { networkProgress(SyncScope.BACKUPS, it) }, preferOpenListUpload = true,
+                onUploadEvent = { stage, message -> runBlocking { log(mutableBackupsTransfer.value.ruleName, stage, message, runId = runId, scope = SyncScope.BACKUPS) } },
+                secureTunnel = tunnel != null)
+            var failures = false
+            val backupRules = dao.rules().filter { it.kind == "backup" }
+            for (entity in backupRules) {
+                var name = "备份规则"
+                try {
+                    val rule = SyncJson.decodeFromString<BackupRule>(entity.payload)
+                    name = rule.name
+                    if (rule.enabled) {
+                        currentFile(SyncScope.BACKUPS, rule.name, "扫描备份目录", 0, 0)
+                        syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId, stats, runId)
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (exception: Exception) { failures = true; log(name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS) }
+            }
+            log("文件备份", "本轮汇总",
+                "发现文件夹 ${stats.foldersFound.size} 个、文件 ${stats.filesFound.get()} 个 · 上传文件夹 ${stats.foldersUploaded.size} 个、文件 ${stats.filesUploaded.get()} 个", "info", runId = runId, scope = SyncScope.BACKUPS)
+            log("文件备份", if (failures) "文件备份完成，部分任务待重试" else "文件备份检查完成", level = if (failures) "error" else "success", runId = runId, scope = SyncScope.BACKUPS)
+            !failures
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (exception: Exception) { log("文件备份", "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS); false }
+        finally { tunnel?.close(); updateTransfer(SyncScope.BACKUPS) { it.copy(active = false) } }
+    }
+
+    private suspend fun syncBackup(rule: BackupRule, cloud: WebDavClient, deviceId: String, stats: RunStats, runId: Long) {
         val tree = storage.source(rule.sourceTreeUri, rule.deleteAfterVerify)
         val files = runInterruptible(Dispatchers.IO) { collectFiles(tree, rule.recursive) }
         val waiting = java.util.concurrent.atomic.AtomicInteger(0)
@@ -297,21 +389,21 @@ class SyncCoordinator(private val application: SyncApplication) {
         val failures = java.util.concurrent.atomic.AtomicInteger(0)
         files.forEachIndexed { index, pair ->
             try {
-                if (processBackupFile(rule, cloud, deviceId, pair.first, pair.second, index, files.size, waiting)) completed.incrementAndGet()
+                if (processBackupFile(rule, cloud, deviceId, pair.first, pair.second, index, files.size, waiting, stats, runId)) completed.incrementAndGet()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (exception: Exception) {
                 val st = runCatching { pair.first.stat() }.getOrNull()
                 val name = st?.name ?: "文件"
-                failures.incrementAndGet(); log(rule.name, "文件需重试", "$name · ${friendlyError(exception)}", "error")
+                failures.incrementAndGet(); log(rule.name, "文件需重试", "$name · ${friendlyError(exception)}", "error", runId = runId, scope = SyncScope.BACKUPS)
                 runCatching { dao.addTransfer(TransferRecord(direction = "upload", name = name, size = st?.size ?: 0, status = "failed", detail = rule.remotePath)) }
             }
         }
-        log(rule.name, "扫描完成", "${completed.get()} 个已归档，${waiting.get()} 个等待稳定")
+        log(rule.name, "扫描完成", "${completed.get()} 个已归档，${waiting.get()} 个等待稳定", runId = runId, scope = SyncScope.BACKUPS)
         check(failures.get() == 0) { "${failures.get()} 个文件未完成，本地已保留，稍后重试" }
     }
 
     private suspend fun processBackupFile(rule: BackupRule, cloud: WebDavClient, deviceId: String, source: BackupNode, relativeDir: String,
-                                          index: Int, total: Int, waiting: java.util.concurrent.atomic.AtomicInteger): Boolean {
+                                          index: Int, total: Int, waiting: java.util.concurrent.atomic.AtomicInteger, stats: RunStats, runId: Long): Boolean {
         val initial = source.stat()
         val name = initial.name
         val key = "${rule.id}|${source.identity}"
@@ -320,8 +412,8 @@ class SyncCoordinator(private val application: SyncApplication) {
         val size = initial.size
         val modified = initial.modified
         if (size <= 0) return false
-        runStats.filesFound.incrementAndGet()
-        if (relativeDir.isNotBlank()) runStats.foldersFound.add(rule.id + ":" + relativeDir)
+        stats.filesFound.incrementAndGet()
+        if (relativeDir.isNotBlank()) stats.foldersFound.add(rule.id + ":" + relativeDir)
         if (observed == null || observed.size != size || observed.modified != modified) {
             dao.putObservation(Observation(key, size, modified, now))
             waiting.incrementAndGet()
@@ -330,7 +422,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             waiting.incrementAndGet()
             return false
         }
-        currentFile(rule.name, name, index + 1, total)
+        currentFile(SyncScope.BACKUPS, rule.name, name, index + 1, total)
         val snapshot = File.createTempFile("backup-", ".snapshot", application.cacheDir)
         try {
             val result = runInterruptible(Dispatchers.IO) {
@@ -346,18 +438,18 @@ class SyncCoordinator(private val application: SyncApplication) {
                     deleteAfterVerify = rule.deleteAfterVerify,
                     sourceStillMatches = matches,
                     deleteSource = { matches(digest(snapshot)) && source.delete() },
-                    stage = { runBlocking { log(rule.name, it, name) } },
+                    stage = { runBlocking { log(rule.name, it, name, runId = runId, scope = SyncScope.BACKUPS) } },
                 )
             }
             if (result.deleted) dao.deleteObservation(key)
             runCatching { dao.clearFailedTransfer("upload", name) }
             if (result.uploaded) {
                 dao.addTransfer(TransferRecord(direction = "upload", name = name, size = size, status = "success", detail = rule.remotePath))
-                runStats.filesUploaded.incrementAndGet()
-                if (relativeDir.isNotBlank()) runStats.foldersUploaded.add(rule.id + ":" + relativeDir)
+                stats.filesUploaded.incrementAndGet()
+                if (relativeDir.isNotBlank()) stats.foldersUploaded.add(rule.id + ":" + relativeDir)
             }
             log(rule.name, if (result.sourceChanged) "已归档，源文件变化已保留" else "已完成",
-                "$name · ${if (result.uploaded) "新文件已上传" else "内容重复，已跳过上传"} · ${if (result.deleted) "本地已清理" else "本地保留"}", "success")
+                "$name · ${if (result.uploaded) "新文件已上传" else "内容重复，已跳过上传"} · ${if (result.deleted) "本地已清理" else "本地保留"}", "success", runId = runId, scope = SyncScope.BACKUPS)
             return true
         } finally { snapshot.delete() }
     }
@@ -383,8 +475,7 @@ class SyncCoordinator(private val application: SyncApplication) {
     }
 
     /** Publishes a local .apk file (e.g. found in a backup folder) to the remote software directory. */
-    suspend fun publishApkFile(apkPath: String) = mutex.withLock {
-        mutableTransfer.update { it.copy(scope = SyncScope.APPS) }
+    suspend fun publishApkFile(apkPath: String) = appsMutex.withLock {
         val file = File(apkPath)
         require(file.isFile) { "安装包不存在" }
         val info = archiveInfo(file) ?: error("不是有效的安装包")
@@ -402,18 +493,18 @@ class SyncCoordinator(private val application: SyncApplication) {
                 tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) }
             }
             val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
-                tunnel != null || settings.allowHttp, onTransfer = ::networkProgress, preferOpenListUpload = true,
-                onUploadEvent = { st, message -> runBlocking { log(label, st, message) }; mutableTransfer.update { it.copy(stage = st) } },
+                tunnel != null || settings.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
+                onUploadEvent = { st, message -> runBlocking { log(label, st, message, scope = SyncScope.APPS) } },
                 secureTunnel = tunnel != null)
             val root = remoteChildPath(normalizeRemoteDirectory(settings.softwareUploadPath), applicationFolderName(label))
-            currentFile(label, file.name)
+            currentFile(SyncScope.APPS, label, file.name)
             runInterruptible(Dispatchers.IO) {
                 val hash = digest(file)
                 val named = namedApkPath(root, label, vn, vc)
                 val recordPath = "$root/releases/${vc}-${hash.sha256}-${settings.deviceId}.json"
                 val previous = if (cloud.exists(recordPath)) runCatching { SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath).toString(Charsets.UTF_8)) }.getOrNull() else null
                 if (previous?.let { it.schema == 1 && it.packageName == pkg && it.versionCode == vc && it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == named } != true) {
-                    cloud.publishNamedApk(named, listOf("$root/packages/${hash.sha256}.apk"), file, hash) { st -> runBlocking { log(label, st) } }
+                    cloud.publishNamedApk(named, listOf("$root/packages/${hash.sha256}.apk"), file, hash) { st -> runBlocking { log(label, st, scope = SyncScope.APPS) } }
                     val release = Release(packageName = pkg, label = label, versionCode = vc, versionName = vn,
                         signerDigests = signers(info), apkPath = named, sha256 = hash.sha256, size = hash.size,
                         minSdk = info.applicationInfo?.minSdkVersion ?: 24,
@@ -424,13 +515,14 @@ class SyncCoordinator(private val application: SyncApplication) {
                 }
             }
         } catch (conflict: RemoteContentConflict) {
-            log(label, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过")
-        } finally { tunnel?.close(); mutableTransfer.update { it.copy(active = false) } }
+            log(label, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", scope = SyncScope.APPS)
+        } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
     }
 
     /** Uploads the locally installed APK for a rule to its remote software directory (one-shot publish). */
-    suspend fun publishLocalApk(rule: AppRule): String = mutex.withLock {
-        mutableTransfer.update { it.copy(scope = SyncScope.APPS) }
+    suspend fun publishLocalApk(rule: AppRule): String = appsMutex.withLock {
+        val runId = nextRunId()
+        val stats = RunStats()
         val credentials = application.settings.connectionSnapshot()
         val connection = credentials.settings
         require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
@@ -441,27 +533,157 @@ class SyncCoordinator(private val application: SyncApplication) {
                 tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) }
             }
             val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
-                tunnel != null || connection.allowHttp, onTransfer = ::networkProgress, preferOpenListUpload = true,
-                onUploadEvent = { stage, message -> runBlocking { log(rule.name, stage, message) }; mutableTransfer.update { it.copy(stage = stage) } }, secureTunnel = tunnel != null)
-            syncApp(rule.copy(publish = true, subscribe = false), cloud, connection.deviceId, emptyList(), emptyList())
-        } finally { tunnel?.close(); mutableTransfer.update { it.copy(active = false) } }
+                tunnel != null || connection.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
+                onUploadEvent = { stage, message -> runBlocking { log(rule.name, stage, message, runId = runId, scope = SyncScope.APPS) } }, secureTunnel = tunnel != null)
+            syncApp(rule.copy(publish = true, subscribe = false), cloud, connection.deviceId, emptyList(), emptyList(), stats, runId)
+        } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
         "完成"
     }
 
-    private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, deviceId: String, sources: List<String>, legacyPaths: List<String>) {
+    /** Packs all private directories of [rule] into `<name>私有目录文件<yyyyMMddHHmmss>.tar.gz` and uploads it. */
+    suspend fun backupPrivateDataNow(rule: AppRule): PrivateDataRecord = appsMutex.withLock {
+        val runId = nextRunId()
+        val stats = RunStats()
+        val credentials = application.settings.connectionSnapshot()
+        val connection = credentials.settings
+        require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
+        check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再上传私有目录" }
+        val label = runCatching { packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString() }
+            .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+        val named = rule.copy(applicationName = label)
+        val path = appUploadPath(named, connection.softwareUploadPath)
+        var tunnel: SshOpenListTunnel? = null
+        try {
+            if (connection.sshEnabled) {
+                tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) }
+            }
+            val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                tunnel != null || connection.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
+                onUploadEvent = { stage, message -> runBlocking { log(named.name, stage, message, runId = runId, scope = SyncScope.APPS) } },
+                secureTunnel = tunnel != null)
+            syncPrivateData(named.copy(remotePath = path), cloud, connection.deviceId, connection.deviceName, stats, runId)
+        } finally { tunnel?.close(); updateTransfer(SyncScope.APPS) { it.copy(active = false) } }
+    }
+
+    /** Downloads a remote private data `.tar.gz` archive, verifies SHA-256, and restores it via Root. */
+    suspend fun downloadAndRestorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup): PrivateDataManifest = appsMutex.withLock {
+        val runId = nextRunId()
+        val record = backup.record
+        require(record.packageName == rule.packageName) { "私有目录归档与目标软件不匹配" }
+        val credentials = application.settings.connectionSnapshot()
+        val connection = credentials.settings
+        require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接" }
+        check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再下载私有目录" }
+        check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
+        currentFile(SyncScope.APPS, rule.name, record.archiveName)
+        var tunnel: SshOpenListTunnel? = null
+        val tempArchive = File.createTempFile("restore-private-", ".tar.gz", application.cacheDir)
+        try {
+            if (connection.sshEnabled) {
+                log(rule.name, "连接下载通道", runId = runId, scope = SyncScope.APPS)
+                tunnel = runInterruptible(Dispatchers.IO) { SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) }
+            }
+            val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                tunnel != null || connection.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, secureTunnel = tunnel != null)
+            runInterruptible(Dispatchers.IO) {
+                check(StatFs(application.cacheDir.path).availableBytes > record.size + 64L * 1024 * 1024) { "本地暂存空间不足，无法下载归档" }
+                cloud.downloadPrivateDataBackup(record, tempArchive,
+                    progress = { networkProgress(SyncScope.APPS, it) },
+                    stage = { stage -> runBlocking { log(rule.name, stage, record.archiveName, runId = runId, scope = SyncScope.APPS) } })
+            }
+            val restored = AppDataBackupManager.restoreArchive(application, tempArchive, rule.packageName) { stage ->
+                runBlocking { log(rule.name, stage, record.archiveName, runId = runId, scope = SyncScope.APPS) }
+            }
+            log(rule.name, "私有目录恢复完成", "${record.archiveName} · 已恢复 ${restored.sections.joinToString("/")}", "success", runId = runId, scope = SyncScope.APPS)
+            dao.addTransfer(TransferRecord(direction = "download", name = record.archiveName, packageName = rule.packageName,
+                versionName = record.versionName, size = record.size, status = "success", detail = record.archivePath))
+            restored
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { log(rule.name, "私有目录恢复已取消", record.archiveName, runId = runId, scope = SyncScope.APPS) }
+            throw cancelled
+        } catch (exception: Exception) {
+            log(rule.name, "私有目录恢复失败", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+            runCatching { dao.addTransfer(TransferRecord(direction = "download", name = record.archiveName, packageName = rule.packageName,
+                versionName = record.versionName, size = record.size, status = "failed", detail = friendlyError(exception))) }
+            throw exception
+        } finally {
+            withContext(NonCancellable) {
+                tunnel?.close()
+                tempArchive.delete()
+                updateTransfer(SyncScope.APPS) { it.copy(active = false) }
+            }
+        }
+    }
+
+    private suspend fun syncPrivateData(
+        rule: AppRule,
+        cloud: WebDavClient,
+        deviceId: String,
+        deviceName: String,
+        stats: RunStats,
+        runId: Long,
+    ): PrivateDataRecord {
+        validatePackageName(rule.packageName)
+        val root = normalizeRemotePath(rule.remotePath)
+        val installed = packageInfo(rule.packageName)
+        val label = rule.applicationName.ifBlank { rule.name }
+        currentFile(SyncScope.APPS, rule.name, "打包私有目录")
+        val packed = AppDataBackupManager.createArchive(
+            context = application,
+            packageName = rule.packageName,
+            label = label,
+            versionName = installed.versionName.orEmpty(),
+            versionCode = version(installed),
+            deviceId = deviceId,
+            deviceName = deviceName,
+        ) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
+        try {
+            currentFile(SyncScope.APPS, rule.name, packed.archiveName)
+            val archivePath = privateDataArchivePath(root, packed.archiveName)
+            val record = PrivateDataRecord(
+                schema = 1,
+                packageName = rule.packageName,
+                label = label,
+                versionName = installed.versionName.orEmpty(),
+                versionCode = version(installed),
+                archiveName = packed.archiveName,
+                archivePath = archivePath,
+                sha256 = packed.digest.sha256,
+                size = packed.digest.size,
+                sections = packed.manifest.sections,
+                deviceId = deviceId,
+                deviceName = deviceName,
+                createdAt = packed.manifest.createdAt,
+            )
+            runInterruptible(Dispatchers.IO) {
+                cloud.uploadPrivateDataBackup(root, packed.file, record) { stage ->
+                    runBlocking { log(rule.name, stage, packed.archiveName, runId = runId, scope = SyncScope.APPS) }
+                }
+            }
+            stats.privateDataBackedUp.incrementAndGet()
+            dao.addTransfer(TransferRecord(direction = "upload", name = packed.archiveName, packageName = rule.packageName,
+                versionName = record.versionName, size = record.size, status = "success", detail = archivePath))
+            log(rule.name, "私有目录已备份", "${packed.archiveName} · 包含 ${record.sections.joinToString("/")}", "success", runId = runId, scope = SyncScope.APPS)
+            return record
+        } finally {
+            packed.file.delete()
+        }
+    }
+
+    private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, deviceId: String, sources: List<String>, legacyPaths: List<String>, stats: RunStats, runId: Long) {
         validatePackageName(rule.packageName)
         val root = normalizeRemotePath(rule.remotePath)
         val installed = packageInfo(rule.packageName)
         val applicationName = rule.applicationName.ifBlank { rule.name }
         val exportName = apkFileName(applicationName, installed.versionName.orEmpty(), version(installed))
-        currentFile(rule.name, exportName)
-        setStage("读取远端版本与对比")
+        currentFile(SyncScope.APPS, rule.name, exportName)
+        setStage(SyncScope.APPS, "读取远端版本与对比")
         // Read the remote catalog ONCE and reuse it for both the publish comparison and the update check.
         val catalog = runInterruptible(Dispatchers.IO) { RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true).readSources(sources, legacyPaths) }
         if (rule.publish) {
             val remoteMaxVersion = catalog.versions.filter { it.release.packageName == rule.packageName }.maxOfOrNull { it.release.versionCode }
             if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
-                log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传")
+                log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传", runId = runId, scope = SyncScope.APPS)
             } else {
                 check(installed.applicationInfo?.splitSourceDirs.isNullOrEmpty()) { "此软件使用分包安装，首版暂不发布分包；请使用官方通用 APK" }
                 val originalApk = File(checkNotNull(installed.applicationInfo?.sourceDir))
@@ -489,12 +711,12 @@ class SyncCoordinator(private val application: SyncApplication) {
                         if (previous?.let { it.schema == 1 && it.packageName == rule.packageName && it.versionCode == version(installed) &&
                             it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == apkPath && it.signerDigests == signers(installed) } != true) {
                             exportLocal(rule, temporary, exportName, hash)
-                            runBlocking { log(rule.name, "发布安装包") }
+                            runBlocking { log(rule.name, "发布安装包", runId = runId, scope = SyncScope.APPS) }
                             val reusablePaths = listOfNotNull(previous?.takeIf {
                                 it.schema == 1 && it.packageName == rule.packageName && it.sha256 == hash.sha256 &&
                                     it.size == hash.size && isReleaseApkPath(root, it)
                             }?.apkPath) + listOf(legacyNamedApkPath(root, hash.sha256, applicationName), "$root/packages/${hash.sha256}.apk")
-                            cloud.publishNamedApk(apkPath, reusablePaths, temporary, hash) { stage -> runBlocking { log(rule.name, stage) } }
+                            cloud.publishNamedApk(apkPath, reusablePaths, temporary, hash) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
                             val release = Release(
                                 packageName = rule.packageName, label = rule.applicationName.ifBlank { rule.name },
                                 versionCode = version(installed), versionName = installed.versionName ?: "",
@@ -508,8 +730,8 @@ class SyncCoordinator(private val application: SyncApplication) {
                             val encoded = SyncJson.encodeToString(release).toByteArray()
                             cloud.commitVerified(recordPath, encoded)
                             check(cloud.readBytes(recordPath).contentEquals(encoded)) { "发布记录校验失败" }
-                            runBlocking { log(rule.name, "已发布", "版本 ${release.versionName} (${release.versionCode})", "success") }
-                            runStats.softwareUpdated.incrementAndGet()
+                            runBlocking { log(rule.name, "已发布", "版本 ${release.versionName} (${release.versionCode})", "success", runId = runId, scope = SyncScope.APPS) }
+                            stats.softwareUpdated.incrementAndGet()
                             runBlocking {
                                 dao.addTransfer(TransferRecord(direction = "upload", name = "${release.label}${if (release.versionName.isNotBlank()) " ${release.versionName}" else ""}",
                                     packageName = release.packageName, versionName = release.versionName, size = release.size, status = "success", detail = apkPath))
@@ -525,15 +747,15 @@ class SyncCoordinator(private val application: SyncApplication) {
                                 committed.versionCode == version(installed) && committed.signerDigests == signers(installed)) { "发布记录校验失败，导出副本已保留" }
                             check(digest(originalApk) == hash && version(packageInfo(rule.packageName)) == version(installed)) { "软件安装文件已变化，导出副本已保留" }
                             exports.forEach { (name, folder) -> check(cleanupLocalExport(rule, name, hash, folder)) { "导出副本已变化或无法清理，已保留" } }
-                            runBlocking { log(rule.name, "APK 副本已清理", "远端文件及发布记录已校验", "success") }
+                            runBlocking { log(rule.name, "APK 副本已清理", "远端文件及发布记录已校验", "success", runId = runId, scope = SyncScope.APPS) }
                         }
                     }
                 } catch (conflict: RemoteContentConflict) {
-                    log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过")
+                    log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", runId = runId, scope = SyncScope.APPS)
                 } finally { temporary.delete() }
             }
         }
-        setStage("检查更新")
+        setStage(SyncScope.APPS, "检查更新")
         if (!rule.subscribe) return
         val release = runInterruptible(Dispatchers.IO) {
             val selected = VersionPolicy.choose(catalog.versions.map { it.release }, rule.packageName, version(installed), rule.trustedSigners.toSet(),
@@ -547,27 +769,27 @@ class SyncCoordinator(private val application: SyncApplication) {
         } ?: return
         val selected = release.release
         check(isReleaseApkPath(release.directory, selected)) { "安装包路径不属于发布目录" }
-        if (!rule.autoInstall) { log(rule.name, "发现更新", "版本 ${selected.versionName}，自动安装已关闭"); return }
+        if (!rule.autoInstall) { log(rule.name, "发现更新", "版本 ${selected.versionName}，自动安装已关闭", runId = runId, scope = SyncScope.APPS); return }
         val apk = File.createTempFile("install-", ".apk", application.cacheDir)
         try {
             runInterruptible(Dispatchers.IO) {
                 check(StatFs(application.cacheDir.path).availableBytes > selected.size + 32L * 1024 * 1024) { "安装暂存空间不足" }
-                currentFile(rule.name, selected.apkPath.substringAfterLast('/'))
-                runBlocking { log(rule.name, "下载更新", selected.versionName) }
+                currentFile(SyncScope.APPS, rule.name, selected.apkPath.substringAfterLast('/'))
+                runBlocking { log(rule.name, "下载更新", selected.versionName, runId = runId, scope = SyncScope.APPS) }
                 cloud.open(selected.apkPath).use { input -> apk.outputStream().use { output -> copyStream(input, output, selected.size) } }
-                runBlocking { log(rule.name, "校验安装包") }
+                runBlocking { log(rule.name, "校验安装包", runId = runId, scope = SyncScope.APPS) }
                 check(digest(apk) == FileDigest(selected.sha256, selected.size)) { "下载的 APK 校验失败" }
                 val candidate = archiveInfo(apk) ?: error("下载文件不是有效 APK")
                 check(candidate.packageName == rule.packageName && version(candidate) == selected.versionCode) { "APK 的包名或版本与发布记录不符" }
                 check(signers(candidate).toSet() == rule.trustedSigners.toSet() && rule.trustedSigners.isNotEmpty()) { "APK 签名与受信任软件不符" }
                 check((candidate.applicationInfo?.minSdkVersion ?: 24) <= Build.VERSION.SDK_INT) { "此版本不支持当前 Android 系统" }
                 check(version(packageInfo(rule.packageName)) < version(candidate)) { "当前版本已变化，本轮跳过安装" }
-                runBlocking { log(rule.name, "安装更新") }
+                runBlocking { log(rule.name, "安装更新", runId = runId, scope = SyncScope.APPS) }
                 RootShell.install(apk)
                 check(version(packageInfo(rule.packageName)) == selected.versionCode) { "安装后版本校验失败" }
             }
-            log(rule.name, "更新完成", selected.versionName, "success")
-            runStats.softwareUpdated.incrementAndGet()
+            log(rule.name, "更新完成", selected.versionName, "success", runId = runId, scope = SyncScope.APPS)
+            stats.softwareUpdated.incrementAndGet()
             dao.addTransfer(TransferRecord(direction = "download", name = selected.apkPath.substringAfterLast('/'),
                 packageName = rule.packageName, versionName = selected.versionName, size = selected.size, status = "success", detail = selected.apkPath))
         } finally { apk.delete() }

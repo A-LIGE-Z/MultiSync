@@ -61,12 +61,14 @@ import dev.multisync.core.AppRule
 import dev.multisync.core.ArchivedFile
 import dev.multisync.core.BackupRule
 import dev.multisync.core.InstalledApp
+import dev.multisync.core.PRIVATE_DATA_DIR
 import dev.multisync.core.VersionRelation
 import dev.multisync.core.SyncJson
 import dev.multisync.core.remoteChildPath
 import dev.multisync.core.applicationFolderName
 import dev.multisync.core.appUploadPath
 import dev.multisync.core.backupUploadPath
+import dev.multisync.core.effectiveBackupPrivateData
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.UUID
@@ -99,6 +101,7 @@ fun SyncApp(model: SyncViewModel) {
     var appPayload by rememberSaveable { mutableStateOf("") }
     var backupPayload by rememberSaveable { mutableStateOf("") }
     var comparedPackage by rememberSaveable { mutableStateOf("") }
+    var privateDataRuleId by rememberSaveable { mutableStateOf("") }
     var versionFromSoftware by rememberSaveable { mutableStateOf(false) }
     var connectionFromVersions by rememberSaveable { mutableStateOf(false) }
     val appDraft = remember(appPayload) { appPayload.takeIf(String::isNotEmpty)?.let { SyncJson.decodeFromString<AppRule>(it) } }
@@ -168,17 +171,20 @@ fun SyncApp(model: SyncViewModel) {
                 "default-app-rule" -> "软件默认规则"
                 "recent-tasks" -> "最近任务"
                 "version" -> "版本详情"
+                "private-data" -> "私有目录文件"
                 else -> labels.getOrElse(tab) { "多端同步" }
             }
+            val selectedPrivateDataRule = remember(apps, privateDataRuleId) { apps.firstOrNull { it.id == privateDataRuleId } }
             val headerAction: (() -> Unit)? = when {
                 detail == "picker" -> ({ model.loadInstalledApps(true) })
                 detail == "versions" || detail == "version" -> ({ model.loadRemoteVersions(force = true) })
+                detail == "private-data" && selectedPrivateDataRule != null -> ({ model.loadPrivateDataBackups(selectedPrivateDataRule, force = true) })
                 detail == "backupRules" -> ({ newBackup() })
                 else -> null
             }
             Scaffold(
                 topBar = { AppHeader(title, if (detail.isNotEmpty()) ({ closeDetail() }) else null,
-                    if (detail in listOf("picker", "versions", "version")) Icons.Outlined.Refresh else Icons.Outlined.Add, headerAction, tab == 0 && detail.isEmpty()) },
+                    if (detail in listOf("picker", "versions", "version", "private-data")) Icons.Outlined.Refresh else Icons.Outlined.Add, headerAction, tab == 0 && detail.isEmpty()) },
                 bottomBar = { if (!wide && detail.isEmpty() && !WindowInsets.isImeVisible) NavigationBar {
                     labels.forEachIndexed { index, label -> NavigationBarItem(tab == index, { tab = index }, icons[index], label) }
                 } },
@@ -195,11 +201,11 @@ fun SyncApp(model: SyncViewModel) {
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            val key = when (detail) { "app" -> "app-${appDraft?.id}"; "backup" -> "backup-${backupDraft?.id}"; "version" -> "version-$comparedPackage"; "" -> "tab-$tab"; else -> detail }
+                            val key = when (detail) { "app" -> "app-${appDraft?.id}"; "backup" -> "backup-${backupDraft?.id}"; "version" -> "version-$comparedPackage"; "private-data" -> "private-data-$privateDataRuleId"; "" -> "tab-$tab"; else -> detail }
                             pageState.SaveableStateProvider(key) {
                                 when (detail) {
                                     "picker" -> InstalledAppPicker(model, ::selectApplication, ::closeDetail, existingPackages = apps.map { it.packageName }.toSet(), onQuickToggle = { app, add -> model.quickToggleApp(app, add) })
-                                    "app" -> appDraft?.let { AppEditor(it, model, ::closeDetail) }
+                                    "app" -> appDraft?.let { AppEditor(it, model, ::closeDetail) { rule -> privateDataRuleId = rule.id; detail = "private-data" } }
                                     "backup" -> backupDraft?.let { BackupEditor(it, model, ::closeDetail) }
                                     "connection" -> ConnectionEditor(settings, model, ::closeDetail, { detail = "deployGuide" })
                                     "schedule" -> ScheduleEditor(settings, model, ::closeDetail)
@@ -209,7 +215,8 @@ fun SyncApp(model: SyncViewModel) {
                                     "about" -> AboutPage(model)
                                     "versions" -> RemoteVersionsPage(model, { comparedPackage = it; versionFromSoftware = false; detail = "version" }, { connectionFromVersions = true; detail = "connection" })
                                     "version" -> RemoteVersionDetails(model, comparedPackage, { section -> recordsTab = section; tab = 2; detail = "" })
-                                    "files" -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" })
+                                    "private-data" -> selectedPrivateDataRule?.let { AppPrivateDataPage(it, model) }
+                                    "files" -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
                                     "backupRules" -> BackupPage(backups, ::newBackup, { backupPayload = SyncJson.encodeToString(it); detail = "backup" })
                                     "taskLogs" -> TaskLogsPage(logs.filter { it.runId == taskRunId })
                                     "deployGuide" -> DeployGuidePage()
@@ -218,8 +225,8 @@ fun SyncApp(model: SyncViewModel) {
                                     else -> when (tab) {
                                         0 -> SoftwarePage(apps, model, { detail = "picker" },
                                             { comparedPackage = it; versionFromSoftware = true; detail = "version" },
-                                            { section -> recordsTab = section; tab = 2; detail = "" }, { model.uploadLocalApk(it) }, { appPayload = SyncJson.encodeToString(it); detail = "app" })
-                                        1 -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" })
+                                            { section -> recordsTab = section; tab = 2; detail = "" }, { model.uploadLocalApk(it) }, { appPayload = SyncJson.encodeToString(it); detail = "app" }, { id -> taskRunId = id; detail = "taskLogs" }, { rule -> privateDataRuleId = rule.id; detail = "private-data" })
+                                        1 -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
                                         2 -> TransfersPage(model, recordsTab) { recordsTab = it }
                                         3 -> SettingsHub(settings, root, model) { detail = it }
                                     }
@@ -380,14 +387,19 @@ private fun OverviewPage(settings: Settings, appCount: Int, backupCount: Int, lo
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> Unit,
-    viewVersion: (String) -> Unit, openRecords: (String) -> Unit, uploadLocal: (AppRule) -> Unit, editRule: (AppRule) -> Unit) {
+    viewVersion: (String) -> Unit, openRecords: (String) -> Unit, uploadLocal: (AppRule) -> Unit, editRule: (AppRule) -> Unit,
+    openTaskDetail: (Long) -> Unit = {}, openPrivateData: (AppRule) -> Unit = {}) {
     val state by model.remoteVersions.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
+    val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
     val downloads by model.apkDownloads.collectAsStateWithLifecycle()
     val uploading by model.uploadingRules.collectAsStateWithLifecycle()
     val backupApks by model.backupApks.collectAsStateWithLifecycle()
-    val transferState by model.transfer.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val appsSyncRunning by model.appsSyncRunning.collectAsStateWithLifecycle()
+    val logs by model.logs.collectAsStateWithLifecycle()
+    val latestSoftwareTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "软件检查" } }
     var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
     val selectionMode = selectedPkgs.isNotEmpty()
     fun togglePkg(pkg: String) { selectedPkgs = if (pkg in selectedPkgs) selectedPkgs - pkg else selectedPkgs + pkg }
@@ -415,7 +427,29 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (transferState.active && transferState.scope != SyncScope.BACKUPS) { item { TransferCard(transferState) } }
+        if (appsTransfer.active && !appsTransfer.manualDownload) {
+            item { TransferCard(appsTransfer, cancel = model::cancelAppsSync, cancelLabel = "取消检查") }
+        } else if (appsSyncRunning) {
+            item {
+                TransferCard(
+                    SyncTransferState(active = true, ruleName = "软件检查", stage = "等待开始", scope = SyncScope.APPS),
+                    cancel = model::cancelAppsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
+        } else if (latestSoftwareTask != null) {
+            item {
+                Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestSoftwareTask.runId) },
+                    insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("最近软件检查", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                        AppText("${formatTime(latestSoftwareTask.time, locale)} · 详情 ›", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    AppText(latestSoftwareTask.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                }
+            }
+        }
         if (selectionMode) {
             item {
                 UiCard(padding = PaddingValues(10.dp)) {
@@ -472,17 +506,23 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                             AppText(rule.name, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
                             AppText(rule.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
                         }
+                        if (rule.effectiveBackupPrivateData(defaultAppRule)) {
+                            IconButton(onClick = { openPrivateData(rule) }) {
+                                Icon(Icons.Outlined.Folder, "私有目录文件", Modifier.size(22.dp), tint = MiuixTheme.colorScheme.primary)
+                            }
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
-                    AppVersionSummary(state, state.comparisons.firstOrNull { it.local.packageName == rule.packageName },
-                        installed.firstOrNull { it.packageName == rule.packageName })
-                    Spacer(Modifier.height(10.dp))
                     val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
+                    val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
                     val latest = cmp?.latest
+                    val remoteMissing = latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
+                    AppVersionSummary(state, cmp, localInstalled)
+                    Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ActionButton("版本详情", { viewVersion(rule.packageName) }, Modifier.weight(1f), primary = false, compact = true)
                         when {
-                            cmp?.relation == VersionRelation.LOCAL_NEWER ->
+                            cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) ->
                                 if (rule.packageName in uploading) ActionButton("上传中", { openRecords("upload") }, Modifier.weight(1f), compact = true)
                                 else ActionButton("上传本地安装包", { uploadLocal(rule) }, Modifier.weight(1f), compact = true)
                             latest != null ->
@@ -536,13 +576,17 @@ private fun BackupPage(rules: List<BackupRule>, add: () -> Unit, edit: (BackupRu
 @Composable
 private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab: (String) -> Unit) {
     val transfers by model.transfers.collectAsStateWithLifecycle()
-    val transferState by model.transfer.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
     val apkDownloads by model.apkDownloads.collectAsStateWithLifecycle()
     val locale = LocalConfiguration.current.locales[0]
     val downloadRecords = remember(transfers) { transfers.filter { it.direction == "download" } }
     val uploadRecords = remember(transfers) { transfers.filter { it.direction == "upload" } }
     val activeDownloads = remember(apkDownloads) { apkDownloads.values.filter { it.active } }
-    val activeUpload = transferState.takeIf { it.active && !it.manualDownload }
+    val activeUploads = listOfNotNull(
+        appsTransfer.takeIf { it.active && !it.manualDownload },
+        backupsTransfer.takeIf { it.active },
+    )
     val recordMsg by model.recordsMessage.collectAsStateWithLifecycle()
     val recordTab = recordsTab
     var showCompleted by rememberSaveable { mutableStateOf(false) }
@@ -568,9 +612,15 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             if (activeDownloads.isEmpty()) item { UiCard { AppText("无进行中的下载任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
             else items(activeDownloads, key = { it.packageName }) { d -> ActiveDownloadCard(d, locale) { model.cancelApkDownload(d.packageName) } }
         } else {
-            item { SectionLabel("上传任务") }
-            if (activeUpload == null) item { UiCard { AppText("无进行中的上传任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
-            else item { TransferCard(activeUpload) }
+            item { SectionLabel("上传任务（${activeUploads.size}）") }
+            if (activeUploads.isEmpty()) item { UiCard { AppText("无进行中的上传任务", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+            else items(activeUploads, key = { it.scope.name }) { task ->
+                TransferCard(
+                    task,
+                    cancel = if (task.scope == SyncScope.BACKUPS) model::cancelBackupsSync else model::cancelAppsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
         }
         item {
             Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp, onClick = { showCompleted = !showCompleted }) {
@@ -686,45 +736,91 @@ private fun DeployGuidePage() {
 }
 
 @Composable
-private fun AppDataBackupPage(model: SyncViewModel) {
-    val apps by model.installedApps.collectAsStateWithLifecycle()
+private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
+    val state by model.privateData.collectAsStateWithLifecycle()
+    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
+    val installed by model.installedApps.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    LaunchedEffect(Unit) { model.loadInstalledApps(force = true) }
+    val locale = LocalConfiguration.current.locales[0]
+    val localApp = installed.firstOrNull { it.packageName == rule.packageName }
+    val remotePath = remember(rule, settings.softwareUploadPath, localApp) {
+        val label = localApp?.label?.ifBlank { null } ?: rule.applicationName.ifBlank { rule.name }
+        remoteChildPath(appUploadPath(rule.copy(applicationName = label), settings.softwareUploadPath), PRIVATE_DATA_DIR)
+    }
+    LaunchedEffect(rule.id, rule.remotePath) {
+        model.loadInstalledApps(force = false)
+        model.loadPrivateDataBackups(rule, force = true)
+    }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             UiCard {
-                AppText("需要 Root 权限。", weight = FontWeight.Medium)
-                Spacer(Modifier.height(4.dp))
-                AppText("备份：把该应用的私有数据（/data/data/<包名>）和安装包打包到 Download/MultiSync/app-backup。恢复：会先停止该应用，再用所选备份覆盖其数据（属主/SELinux 会修正）。请只对你信任的应用操作。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                ApplicationIdentity(model, rule.packageName, rule.name)
+                Spacer(Modifier.height(10.dp))
+                AppText("远端私有目录：$remotePath", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                if (localApp != null) {
+                    Spacer(Modifier.height(4.dp))
+                    AppText("本机当前版本：${versionLabel(localApp.versionName, localApp.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+                Spacer(Modifier.height(6.dp))
+                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一 .tar.gz 上传，需 Root 权限；恢复前会先停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+                Spacer(Modifier.height(12.dp))
+                ActionButton(
+                    if (state.busy) "处理中…" else "立即备份并上传全部私有目录",
+                    { model.backupPrivateData(rule) },
+                    Modifier.fillMaxWidth(),
+                    enabled = !state.busy && localApp != null,
+                )
             }
         }
-        items(apps.filter { !it.isSystem }, key = { it.packageName }) { a ->
-            val backups = model.appBackupFiles(a.packageName)
-            UiCard(padding = PaddingValues(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ApplicationIcon(model, a.packageName, a.label, 34.dp)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        AppText(a.label, weight = FontWeight.Medium, maxLines = 1)
-                        AppText(a.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
-                        if (backups.isNotEmpty()) AppText("${backups.size} 份备份 · 最近 " + SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(backups.first().lastModified())),
-                            size = 11.sp, color = MiuixTheme.colorScheme.primary, maxLines = 1)
+        if (appsTransfer.active && !appsTransfer.manualDownload) {
+            item { TransferCard(appsTransfer) }
+        }
+        if (state.error.isNotBlank()) {
+            item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
+        }
+        if (state.loading) {
+            item { UiCard { AppText("正在读取远端私有目录备份…", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        }
+        if (state.loaded && state.backups.isEmpty() && !state.loading) {
+            item { UiCard { AppText("远端暂无此软件的私有目录备份文件。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        }
+        if (state.backups.isNotEmpty()) {
+            item { SectionLabel("远端私有目录文件（${state.backups.size}）") }
+            items(state.backups, key = { it.record.archivePath + "|" + it.record.sha256 }) { backup ->
+                val rec = backup.record
+                val deviceLabel = rec.deviceName.ifBlank { if (rec.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                UiCard(padding = PaddingValues(14.dp)) {
+                    AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
+                    Spacer(Modifier.height(6.dp))
+                    AppText("${formatTime(rec.createdAt, locale)} · $deviceLabel · ${fmtBytes(rec.size, locale)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    if (rec.versionCode > 0 || rec.versionName.isNotBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        AppText("备份时版本：${versionLabel(rec.versionName, rec.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("备份", { model.backupAppData(a) }, Modifier.weight(1f), compact = true)
-                    ActionButton("恢复", {
-                        val latest = model.appBackupFiles(a.packageName).firstOrNull()
-                        if (latest == null) model.toast("暂无该应用的备份") else {
+                    if (rec.sections.isNotEmpty()) {
+                        Spacer(Modifier.height(3.dp))
+                        AppText("包含分区：${rec.sections.joinToString(" / ")}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    ActionButton(
+                        if (state.busy) "处理中…" else "下载并恢复",
+                        {
+                            val downgradeWarn = if (localApp != null && rec.versionCode > localApp.versionCode)
+                                "\n\n⚠️ 警告：该备份来自更高版本（${versionLabel(rec.versionName, rec.versionCode)}），而本机当前版本较低（${versionLabel(localApp.versionName, localApp.versionCode)}），直接恢复可能导致应用闪退，建议先下载安装最新 APK 再恢复。"
+                            else ""
                             android.app.AlertDialog.Builder(context)
-                                .setTitle("恢复 ${a.label}")
-                                .setMessage("将停止该应用并用最近的一份备份覆盖其数据，确定继续？")
-                                .setPositiveButton("恢复") { _, _ -> model.restoreAppData(a, latest) }
+                                .setTitle("恢复 ${rule.name} 私有目录")
+                                .setMessage("将下载并校验 ${rec.archiveName}，停止本机应用后覆盖其全部私有目录（${rec.sections.joinToString("/")}），并修正权限与 SELinux。$downgradeWarn\n\n确定继续？")
+                                .setPositiveButton("下载并恢复") { _, _ -> model.restorePrivateData(rule, backup) }
                                 .setNegativeButton("取消", null)
                                 .show()
-                        }
-                    }, Modifier.weight(1f), compact = true, primary = false, enabled = backups.isNotEmpty())
+                        },
+                        Modifier.fillMaxWidth(),
+                        compact = true,
+                        enabled = !state.busy && localApp != null,
+                    )
                 }
             }
         }
@@ -742,6 +838,10 @@ private fun RecentTasksPage(logs: List<TaskLog>, openRun: (Long) -> Unit) {
         }
         items(summaries, key = { it.id }) { s ->
             Card(Modifier.fillMaxWidth().clickable { openRun(s.runId) }, insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
+                if (s.ruleName.isNotBlank()) {
+                    AppText(s.ruleName, size = 13.sp, weight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                }
                 AppText(s.message, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 5)
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -776,11 +876,14 @@ private fun TaskLogsPage(logs: List<TaskLog>) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, onManageRules: () -> Unit = {}, onEditRule: (BackupRule) -> Unit = {}) {
+private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, onManageRules: () -> Unit = {}, onEditRule: (BackupRule) -> Unit = {}, openTaskDetail: (Long) -> Unit = {}) {
     val state by model.archivedFiles.collectAsStateWithLifecycle()
     val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
-    val transferState by model.transfer.collectAsStateWithLifecycle()
+    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
+    val backupsSyncRunning by model.backupsSyncRunning.collectAsStateWithLifecycle()
+    val logs by model.logs.collectAsStateWithLifecycle()
+    val latestBackupTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "文件备份" } }
     val entities by model.rules.collectAsStateWithLifecycle()
     val ruleRoots = remember(entities, settings.fileUploadPath) {
         entities.filter { it.kind == "backup" }.mapNotNull { runCatching { SyncJson.decodeFromString<BackupRule>(it.payload) }.getOrNull() }
@@ -825,7 +928,29 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (transferState.active && transferState.scope != SyncScope.APPS) { item { TransferCard(transferState) } }
+        if (backupsTransfer.active) {
+            item { TransferCard(backupsTransfer, cancel = model::cancelBackupsSync, cancelLabel = "取消检查") }
+        } else if (backupsSyncRunning) {
+            item {
+                TransferCard(
+                    SyncTransferState(active = true, ruleName = "文件备份", stage = "等待开始", scope = SyncScope.BACKUPS),
+                    cancel = model::cancelBackupsSync,
+                    cancelLabel = "取消检查",
+                )
+            }
+        } else if (latestBackupTask != null) {
+            item {
+                Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestBackupTask.runId) },
+                    insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("最近文件备份检查", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
+                        AppText("${formatTime(latestBackupTask.time, locale)} · 详情 ›", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    AppText(latestBackupTask.message, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                }
+            }
+        }
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ruleRoots.forEach { (rule, _) ->
@@ -953,12 +1078,13 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
     var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
     var follow by rememberSaveable { mutableStateOf(initial.followUploadPath) }
     var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
+    var privateData by rememberSaveable { mutableStateOf(initial.backupPrivateData == true) }
     val settings by model.settings.collectAsStateWithLifecycle()
     var softwarePath by rememberSaveable(settings.softwareUploadPath) { mutableStateOf(settings.softwareUploadPath) }
     var choosingDefaultDir by rememberSaveable { mutableStateOf(false) }
     EditorLayout("保存默认规则", {
         model.saveDefaultAppRule(initial.copy(publish = publish, subscribe = subscribe, autoInstall = install,
-            deleteExportAfterVerify = cleanup, followUploadPath = follow, enabled = enabled))
+            deleteExportAfterVerify = cleanup, followUploadPath = follow, enabled = enabled, backupPrivateData = privateData))
         if (softwarePath != settings.softwareUploadPath) model.savePreferences(settings.copy(softwareUploadPath = softwarePath))
         close()
     }) {
@@ -980,6 +1106,8 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
             ToggleRow("自动静默安装更新", install, { install = it }, "开启后自动静默安装下载的安装包，需要 Root 权限；点击下载记录卡片可拉起系统安装器（无需 Root）", subscribe)
+            GroupDivider()
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录为 .tar.gz 上传，并在软件卡片右上角显示入口")
         }
         UiCard(padding = PaddingValues(0.dp)) {
             ToggleRow("跟随配置上传目录", follow, { follow = it })
@@ -996,7 +1124,9 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
 }
 
 @Composable
-private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit) {
+private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit, openPrivateData: (AppRule) -> Unit = {}) {
+    val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
+    val defaultPrivateData = defaultAppRule?.backupPrivateData == true
     var name by rememberSaveable { mutableStateOf(initial.name) }
     var remote by rememberSaveable { mutableStateOf(initial.remotePath) }
     var followPath by rememberSaveable { mutableStateOf(initial.followUploadPath) }
@@ -1006,6 +1136,8 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit)
     var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
     var export by rememberSaveable { mutableStateOf(initial.exportTreeUri) }
     var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
+    var privateData by rememberSaveable(initial.id, defaultPrivateData) { mutableStateOf(initial.effectiveBackupPrivateData(defaultAppRule)) }
+    var privateDataTouched by rememberSaveable(initial.id) { mutableStateOf(initial.backupPrivateData != null) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var choosingRemote by rememberSaveable { mutableStateOf(false) }
     val apps by model.installedApps.collectAsStateWithLifecycle()
@@ -1021,8 +1153,10 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit)
     }
     val label = apps.firstOrNull { it.packageName == initial.packageName }?.label ?: initial.applicationName.ifBlank { initial.name }
     val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
+    val privateDataValue: Boolean? = if (privateDataTouched || privateData != defaultPrivateData) privateData else null
     EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish && !split,
-        subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup), close) }) {
+        subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
+        backupPrivateData = privateDataValue), close) }) {
         UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
         UiCard {
             ToggleRow("跟随配置上传目录", followPath, { if (!it) remote = destination; followPath = it })
@@ -1046,6 +1180,9 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit)
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
             ToggleRow("自动安装更新", install, { install = it }, "需要 Root 授权", subscribe)
+            GroupDivider()
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it; privateDataTouched = true },
+                "打包全部私有目录为 .tar.gz 上传到远端；开启后在软件卡片右上角可查看与恢复")
         }
         if (split) AppText("分包应用可订阅兼容的通用安装包。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         UiCard(padding = PaddingValues(0.dp)) {
@@ -1058,25 +1195,10 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit)
                 ToggleRow("校验后清理导出副本", cleanup, { cleanup = it }, "已安装软件不受影响")
             }
         }
-        val installedApp = apps.firstOrNull { it.packageName == initial.packageName }
-        val appBackups = model.appBackupFiles(initial.packageName)
-        UiCard(padding = PaddingValues(14.dp)) {
-            AppText("应用数据备份（Root）", weight = FontWeight.Medium)
-            Spacer(Modifier.height(4.dp))
-            AppText(if (appBackups.isEmpty()) "暂无备份。备份会把该应用私有数据+安装包打包到 Download/MultiSync/app-backup。"
-                else "已有 ${appBackups.size} 份备份，最近一份可用于恢复。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionButton("备份数据", { if (installedApp == null) model.toast("应用未安装") else model.backupAppData(installedApp) }, Modifier.weight(1f), compact = true)
-                ActionButton("恢复数据", {
-                    val latest = model.appBackupFiles(initial.packageName).firstOrNull()
-                    if (installedApp == null) model.toast("应用未安装") else if (latest == null) model.toast("暂无该应用的备份")
-                    else android.app.AlertDialog.Builder(context)
-                        .setTitle("恢复 ${installedApp.label} 的数据")
-                        .setMessage("将停止该应用并用最近一份备份覆盖其私有数据，确定继续？")
-                        .setPositiveButton("恢复") { _, _ -> model.restoreAppData(installedApp, latest) }
-                        .setNegativeButton("取消", null).show()
-                }, Modifier.weight(1f), compact = true, primary = false, enabled = installedApp != null && appBackups.isNotEmpty())
+        val savedRule = saved.firstOrNull { it.id == initial.id }?.let { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
+        if (privateData && savedRule != null) {
+            UiCard(padding = PaddingValues(0.dp)) {
+                MenuRow("远端私有目录文件", "查看、上传、下载并恢复此软件的私有目录备份", Icons.Outlined.Folder) { openPrivateData(savedRule) }
             }
         }
         if (saved.any { it.id == initial.id }) ActionButton("移除此规则", { model.deleteRule(initial.id); close() }, Modifier.fillMaxWidth(), primary = false)

@@ -2,142 +2,252 @@ package dev.multisync.app.sync
 
 import android.content.Context
 import android.os.Process
-import dev.multisync.app.data.ManagedStorage
-import dev.multisync.core.SyncJson
-import dev.multisync.core.shellQuote
-import dev.multisync.core.validatePackageName
+import android.os.StatFs
+import dev.multisync.core.*
 import java.io.File
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 
-@Serializable
-data class AppBackupMeta(
-    val packageName: String,
-    val label: String = "",
-    val versionName: String = "",
-    val versionCode: Long = 0,
-    val uid: Int = 0,
-    val createdAt: Long = 0,
-    val hasApk: Boolean = false,
+data class PackedPrivateData(
+    val file: File,
+    val archiveName: String,
+    val manifest: PrivateDataManifest,
+    val digest: FileDigest,
 )
 
-/** Root-based backup/restore of an app's private data (+ its APK) into a zip. */
+/**
+ * Root-based full private directory backup/restore engine using tar.gz.
+ * Clean-room implementation covering all five Android app private directories
+ * (user, user_de, Android/data, obb, media) with safe exclusions, clean restore,
+ * UID/GID ownership fixup, SELinux context restore, and post-restore verification.
+ */
 object AppDataBackupManager {
-    private const val MAX_RESTORE_ENTRIES = 50_000
-    private const val MAX_RESTORE_BYTES = 2L * 1024 * 1024 * 1024
+    private data class SectionSpec(
+        val key: String,
+        val parentDir: String,
+        val internal: Boolean,
+        val excludeDirs: List<String>,
+        val extraExcludes: List<String> = emptyList(),
+    )
 
-    fun backupDir(context: Context): File? = ManagedStorage.ensure(context)?.let { File(it, "app-backup").apply { if (!isDirectory) mkdirs() } }
+    private val sections = listOf(
+        SectionSpec("user", "/data/user/0", true, listOf(".ota", "cache", "lib", "code_cache", "no_backup")),
+        SectionSpec("user_de", "/data/user_de/0", true, listOf(".ota", "cache", "lib", "code_cache", "no_backup")),
+        SectionSpec("data", "/storage/emulated/0/Android/data", false, listOf("cache"), listOf("Backup_*", ".trashed-*")),
+        SectionSpec("obb", "/storage/emulated/0/Android/obb", false, listOf("cache"), listOf("Backup_*", ".trashed-*")),
+        SectionSpec("media", "/storage/emulated/0/Android/media", false, listOf("cache"), listOf("Backup_*", ".trashed-*")),
+    )
 
-    private fun staging(context: Context): File = File(context.cacheDir, "app-backup-stage").apply { if (!isDirectory) mkdirs() }
+    private val allowedOuterEntries = (sections.map { "${it.key}.tar" } + "manifest.json").toSet()
 
-    fun list(context: Context, packageName: String): List<File> =
-        backupDir(context)?.listFiles { _, n -> n.startsWith(packageName + "_") && n.endsWith(".zip") }?.sortedByDescending { it.lastModified() } ?: emptyList()
+    private fun q(value: String): String = shellQuote(value)
 
-    internal fun extractZipSafely(zip: File, stage: File): AppBackupMeta? {
-        val stageRoot = stage.canonicalFile
-        val rootPrefix = stageRoot.path + File.separator
-        var meta: AppBackupMeta? = null
-        var entryCount = 0
-        var totalBytes = 0L
-        val buffer = ByteArray(64 * 1024)
-        ZipInputStream(zip.inputStream().buffered()).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                check(++entryCount <= MAX_RESTORE_ENTRIES) { "备份文件条目过多，拒绝恢复" }
-                val target = File(stageRoot, entry.name).canonicalFile
-                check(target.path.startsWith(rootPrefix)) { "备份文件包含非法路径：${entry.name}" }
-                if (entry.isDirectory) {
-                    target.mkdirs()
-                } else {
-                    target.parentFile?.mkdirs()
-                    target.outputStream().use { output ->
-                        while (true) {
-                            val count = zis.read(buffer)
-                            if (count < 0) break
-                            totalBytes += count
-                            check(totalBytes <= MAX_RESTORE_BYTES) { "备份解压体积超过安全上限" }
-                            output.write(buffer, 0, count)
-                        }
-                    }
-                    if (entry.name == "meta.json") {
-                        meta = runCatching { SyncJson.decodeFromString<AppBackupMeta>(target.readText()) }.getOrNull()
-                    }
-                }
-                entry = zis.nextEntry
-            }
-        }
-        return meta
+    private fun excludeFlags(spec: SectionSpec, packageName: String): String = buildList {
+        spec.excludeDirs.forEach { add("--exclude=${q("$packageName/$it")}") }
+        spec.extraExcludes.forEach { add("--exclude=${q(it)}") }
+    }.joinToString(" ")
+
+    private fun cleanRestoreCommand(spec: SectionSpec, dst: String): String {
+        val preserved = spec.excludeDirs.joinToString(" ") { "-not -name ${q(it)}" }
+        return "mkdir -p ${q(dst)} && find ${q(dst)} -mindepth 1 -maxdepth 1 $preserved -exec rm -rf {} +"
     }
 
-    suspend fun backup(context: Context, packageName: String, label: String, versionName: String, versionCode: Long, uid: Int, apkPath: String?): File = withContext(Dispatchers.IO) {
+    /**
+     * Packs ALL existing private directories of [packageName] into a single `.tar.gz` file
+     * named `<applicationName>私有目录文件<yyyyMMddHHmmss>.tar.gz` under `cacheDir`.
+     * Caller owns and must delete [PackedPrivateData.file] when finished.
+     */
+    suspend fun createArchive(
+        context: Context,
+        packageName: String,
+        label: String,
+        versionName: String,
+        versionCode: Long,
+        deviceId: String,
+        deviceName: String,
+        createdAt: Long = System.currentTimeMillis(),
+        onStage: (String) -> Unit = {},
+    ): PackedPrivateData = withContext(Dispatchers.IO) {
         validatePackageName(packageName)
-        require(packageName != context.packageName) { "不支持备份多端同步自身数据" }
+        require(packageName != context.packageName) { "不支持备份多端同步自身私有目录" }
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
-        val stage = staging(context)
-        stage.deleteRecursively(); stage.mkdirs()
+        check(StatFs(context.cacheDir.path).availableBytes >= 64L * 1024 * 1024) { "本地暂存空间不足，请清理存储后重试" }
+
+        val stage = File(context.cacheDir, "private-data-pack-${UUID.randomUUID()}").apply { mkdirs() }
+        val archiveName = privateDataArchiveName(label.ifBlank { packageName }, formatPrivateDataTimestamp(createdAt))
+        val outFile = File(context.cacheDir, "private-data-${UUID.randomUUID()}.tar.gz")
+        val ownUid = Process.myUid()
         try {
-            val dataDir = File(stage, "data").apply { mkdirs() }
-            val q = { p: String -> shellQuote(p) }
-            val ownUid = Process.myUid()
-            val apkCopy = apkPath?.let { "cp -a ${q(it)} ${q(File(stage, "app.apk").absolutePath)} 2>/dev/null; " } ?: ""
-            val result = RootShell.run(
-                "cp -a /data/data/${q(packageName)}/. ${q(dataDir.absolutePath)}/ 2>/dev/null; $apkCopy" +
-                    "chown -R $ownUid:$ownUid ${q(stage.absolutePath)} && chmod -R u+rX ${q(stage.absolutePath)}",
-                300
-            )
-            check(result.code == 0 && (dataDir.listFiles()?.isNotEmpty() == true)) {
-                "读取应用数据失败：${result.output.ifBlank { "Root 未授权或无数据" }.take(200)}"
-            }
-            val dir = backupDir(context) ?: error("请先在设置中授权文件访问")
-            val out = File(dir, "${packageName}_${versionName.ifBlank { versionCode.toString() }}_${System.currentTimeMillis()}.zip")
-            try {
-                ZipOutputStream(out.outputStream().buffered()).use { zos ->
-                    val meta = AppBackupMeta(packageName, label, versionName, versionCode, uid, System.currentTimeMillis(), apkPath != null)
-                    zos.putNextEntry(ZipEntry("meta.json")); zos.write(SyncJson.encodeToString(meta).toByteArray()); zos.closeEntry()
-                    stage.walkTopDown().filter { it.isFile }.forEach { f ->
-                        zos.putNextEntry(ZipEntry(f.relativeTo(stage).path.replace(File.separatorChar, '/')))
-                        f.inputStream().use { it.copyTo(zos) }
-                        zos.closeEntry()
-                    }
+            onStage("停止目标应用以确保数据一致")
+            RootShell.run("am force-stop ${q(packageName)}", 30)
+
+            val packedSections = mutableListOf<String>()
+            for (spec in sections) {
+                checkCancellation()
+                val targetPath = "${spec.parentDir}/$packageName"
+                val existsCheck = RootShell.run("[ -d ${q(targetPath)} ] && echo yes || echo no", 15)
+                if (existsCheck.output.trim() != "yes") continue
+
+                onStage("打包私有目录 (${spec.key})")
+                val sectionTar = File(stage, "${spec.key}.tar")
+                val excludes = excludeFlags(spec, packageName)
+                val packResult = RootShell.run(
+                    "tar -cpf ${q(sectionTar.absolutePath)} $excludes -C ${q(spec.parentDir)} ${q(packageName)}",
+                    300
+                )
+                check(packResult.code == 0) {
+                    "打包 ${spec.key} 失败：${packResult.output.take(200).ifBlank { "tar 执行错误" }}"
                 }
-            } catch (exception: Exception) {
-                out.delete()
-                throw exception
+                val sizeCheck = RootShell.run("[ -s ${q(sectionTar.absolutePath)} ] && echo ok || echo empty", 15)
+                if (sizeCheck.output.trim() == "ok") {
+                    packedSections.add(spec.key)
+                }
             }
-            out
+            check(packedSections.isNotEmpty()) { "未找到该软件的私有目录数据" }
+
+            val manifest = PrivateDataManifest(
+                schema = 1,
+                packageName = packageName,
+                label = label.ifBlank { packageName },
+                versionName = versionName,
+                versionCode = versionCode,
+                sections = packedSections,
+                deviceId = deviceId,
+                deviceName = deviceName,
+                createdAt = createdAt,
+            )
+            File(stage, "manifest.json").writeText(SyncJson.encodeToString(manifest))
+
+            onStage("压缩私有目录归档")
+            val entriesArg = (listOf("manifest.json") + packedSections.map { "$it.tar" }).joinToString(" ") { q(it) }
+            val compress = RootShell.run(
+                "tar -czf ${q(outFile.absolutePath)} -C ${q(stage.absolutePath)} $entriesArg && " +
+                    "chown $ownUid:$ownUid ${q(outFile.absolutePath)} && chmod 600 ${q(outFile.absolutePath)}",
+                600
+            )
+            check(compress.code == 0 && outFile.isFile && outFile.length() > 0) {
+                "压缩私有目录归档失败：${compress.output.take(200).ifBlank { "tar.gz 生成失败" }}"
+            }
+
+            onStage("校验归档完整性")
+            val testArchive = RootShell.run("tar -tzf ${q(outFile.absolutePath)}", 120)
+            check(testArchive.code == 0) { "归档完整性自检失败：${testArchive.output.take(200)}" }
+            validateTarEntryPaths(testArchive.output.lineSequence().toList(), allowedOuterEntries)
+
+            PackedPrivateData(outFile, archiveName, manifest, digest(outFile))
+        } catch (exception: Exception) {
+            outFile.delete()
+            throw exception
         } finally {
+            RootShell.run("rm -rf ${q(stage.absolutePath)}", 30)
             stage.deleteRecursively()
         }
     }
 
-    suspend fun restore(context: Context, zip: File): AppBackupMeta = withContext(Dispatchers.IO) {
+    /**
+     * Restores a verified `.tar.gz` private data archive for [expectedPackageName].
+     * Enforces tar path validation, target-device UID lookup, clean restore (preserving lib/cache),
+     * SELinux context restoration, and post-restore ownership verification.
+     */
+    suspend fun restoreArchive(
+        context: Context,
+        archiveFile: File,
+        expectedPackageName: String,
+        onStage: (String) -> Unit = {},
+    ): PrivateDataManifest = withContext(Dispatchers.IO) {
+        validatePackageName(expectedPackageName)
+        require(expectedPackageName != context.packageName) { "不支持恢复多端同步自身私有目录" }
+        require(archiveFile.isFile && archiveFile.length() > 0) { "私有目录归档文件不存在或为空" }
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
-        val stage = staging(context)
-        stage.deleteRecursively(); stage.mkdirs()
+
+        val targetUid = runCatching { context.packageManager.getApplicationInfo(expectedPackageName, 0).uid }
+            .getOrElse { error("本机未安装 $expectedPackageName，请先安装对应软件再恢复私有目录") }
+        check(targetUid >= 10_000) { "目标应用 UID 异常，拒绝恢复私有目录" }
+
+        val ownUid = Process.myUid()
+        val stage = File(context.cacheDir, "private-data-restore-${UUID.randomUUID()}").apply { mkdirs() }
         try {
-            val m = extractZipSafely(zip, stage) ?: error("备份文件缺少元数据")
-            validatePackageName(m.packageName)
-            require(m.packageName != context.packageName) { "不支持恢复多端同步自身数据" }
-            val targetUid = runCatching { context.packageManager.getApplicationInfo(m.packageName, 0).uid }
-                .getOrElse { error("本机未安装 ${m.packageName}，请先安装对应软件再恢复数据") }
-            check(targetUid >= 10_000) { "目标应用 UID 异常，拒绝恢复数据" }
-            val dataDir = File(stage, "data")
-            check(dataDir.isDirectory) { "备份文件缺少数据目录" }
-            val q = { p: String -> shellQuote(p) }
-            val path = "/data/data/" + m.packageName
-            val result = RootShell.run(
-                "am force-stop ${q(m.packageName)} && mkdir -p ${q(path)} && cp -a ${q(dataDir.absolutePath)}/. ${q(path)}/ && chown -R $targetUid:$targetUid ${q(path)} && (restorecon -R ${q(path)} 2>/dev/null || true)",
+            onStage("检查归档结构")
+            val outerList = RootShell.run("tar -tzf ${q(archiveFile.absolutePath)}", 120)
+            check(outerList.code == 0) { "无法读取归档内容：${outerList.output.take(200)}" }
+            validateTarEntryPaths(outerList.output.lineSequence().toList(), allowedOuterEntries)
+
+            onStage("解包归档元数据")
+            val extractOuter = RootShell.run(
+                "tar -xzf ${q(archiveFile.absolutePath)} -C ${q(stage.absolutePath)} && " +
+                    "chown $ownUid:$ownUid ${q(File(stage, "manifest.json").absolutePath)}",
                 300
             )
-            check(result.code == 0) { "恢复失败：${result.output.take(200).ifBlank { "Root 未授权" }}" }
-            m
+            check(extractOuter.code == 0) { "解压私有目录归档失败：${extractOuter.output.take(200)}" }
+
+            val manifestFile = File(stage, "manifest.json")
+            check(manifestFile.isFile) { "归档缺少 manifest.json 元数据" }
+            val manifest = runCatching { SyncJson.decodeFromString<PrivateDataManifest>(manifestFile.readText()) }
+                .getOrElse { error("归档元数据格式无效") }
+            check(manifest.schema == 1 && manifest.packageName == expectedPackageName) {
+                "归档包名（${manifest.packageName}）与目标应用（$expectedPackageName）不一致，已拒绝恢复"
+            }
+            check(manifest.sections.isNotEmpty() && manifest.sections.all { it in ALL_PRIVATE_DATA_SECTIONS }) {
+                "归档包含无效的私有目录分区"
+            }
+
+            onStage("停止目标应用")
+            RootShell.run("am force-stop ${q(expectedPackageName)}", 30)
+
+            for (spec in sections.filter { it.key in manifest.sections }) {
+                checkCancellation()
+                val sectionTar = File(stage, "${spec.key}.tar")
+                val tarExists = RootShell.run("[ -f ${q(sectionTar.absolutePath)} ] && echo yes || echo no", 15)
+                if (tarExists.output.trim() != "yes") continue
+
+                onStage("校验并恢复 ${spec.key}")
+                val innerList = RootShell.run("tar -tf ${q(sectionTar.absolutePath)}", 120)
+                check(innerList.code == 0) { "读取 ${spec.key} 归档条目失败：${innerList.output.take(200)}" }
+                validateTarEntryPaths(innerList.output.lineSequence().toList(), setOf(expectedPackageName))
+
+                val dst = "${spec.parentDir}/$expectedPackageName"
+                val savedContext = if (spec.internal) {
+                    val existingCtx = RootShell.run("ls -Zd ${q(dst)} 2>/dev/null | awk 'NF>1{print \$1}'", 15).output.trim()
+                    if (existingCtx.isNotBlank() && existingCtx != "?") existingCtx
+                    else RootShell.run("ls -Zd ${q(spec.parentDir)} 2>/dev/null | awk 'NF>1{print \$1}'", 15)
+                        .output.trim().replace("system_data_file", "app_data_file")
+                } else ""
+
+                val clean = RootShell.run(cleanRestoreCommand(spec, dst), 120)
+                check(clean.code == 0) { "清理目标目录 ${spec.key} 失败：${clean.output.take(200)}" }
+
+                val excludes = excludeFlags(spec, expectedPackageName)
+                val extract = RootShell.run("tar -xpf ${q(sectionTar.absolutePath)} $excludes -C ${q(spec.parentDir)}", 300)
+                check(extract.code == 0) { "恢复 ${spec.key} 失败：${extract.output.take(200)}" }
+
+                val gid = if (spec.internal) targetUid else {
+                    RootShell.run("stat -c %g ${q(spec.parentDir)} 2>/dev/null", 15).output.trim().toIntOrNull() ?: targetUid
+                }
+                val chown = RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
+                check(chown.code == 0) { "修复 ${spec.key} 属主失败：${chown.output.take(200)}" }
+
+                if (spec.internal && savedContext.isNotBlank() && savedContext != "?") {
+                    val chcon = RootShell.run("chcon -hR ${q(savedContext)} ${q("$dst/")}", 120)
+                    if (chcon.code != 0) RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
+                } else {
+                    RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
+                }
+
+                // Post-restore ownership verification & retry (handles FUSE / busy-file edge cases).
+                val mismatched = RootShell.run("find ${q("$dst/")} ! -user $targetUid 2>/dev/null | wc -l", 60)
+                    .output.trim().toIntOrNull() ?: 0
+                if (mismatched > 0) {
+                    RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
+                }
+            }
+
+            onStage("私有目录恢复完成")
+            manifest
         } finally {
+            RootShell.run("rm -rf ${q(stage.absolutePath)}", 30)
             stage.deleteRecursively()
         }
     }

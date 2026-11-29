@@ -256,10 +256,10 @@ internal fun remoteVersionStatus(state: RemoteVersionsState, comparison: AppVers
 
 @Composable
 internal fun AppVersionSummary(state: RemoteVersionsState, comparison: AppVersionComparison?, local: InstalledApp?) {
+    val installed = comparison?.local ?: local
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             AppText("本机版本", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            val installed = comparison?.local ?: local
             AppText(installed?.let { versionLabel(it.versionName, it.versionCode) } ?: "未读取到", size = 13.sp, maxLines = 3)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -269,6 +269,7 @@ internal fun AppVersionSummary(state: RemoteVersionsState, comparison: AppVersio
                 state.error.isNotBlank() -> "读取失败"
                 !state.loaded -> "尚未读取"
                 state.problems.isNotEmpty() -> "尚未确认"
+                installed != null -> "远端无应用"
                 else -> "暂无版本"
             }, size = 13.sp, maxLines = 3)
         }

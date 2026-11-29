@@ -104,7 +104,7 @@ class RemoteVersionCatalog(
             val children = attempt(parent, problems) { cloud.list(parent) }.orEmpty()
             check(children.count { it.isDirectory } <= 500) { "软件目录过多，请缩小读取范围" }
             if (children.any { it.isDirectory && it.name == "releases" }) directories.add(parent)
-            children.filter { it.isDirectory && it.name !in setOf("releases", "packages", "objects", "records") }.forEach {
+            children.filter { it.isDirectory && it.name !in setOf("releases", "packages", "objects", "records", PRIVATE_DATA_DIR) }.forEach {
                 directories.add(remoteChildPath(parent, it.name))
             }
         }

@@ -49,6 +49,8 @@ class SettingsStore(context: Context) {
     private val alias = "multisync_webdav_password"
     private val mutable = MutableStateFlow(load())
     val state = mutable.asStateFlow()
+    private val mutableDefaultAppRule = MutableStateFlow(defaultAppRule())
+    val defaultAppRuleState = mutableDefaultAppRule.asStateFlow()
 
     private fun load(): Settings {
         val id = preferences.getString("device_id", null) ?: UUID.randomUUID().toString().also {
@@ -111,6 +113,7 @@ class SettingsStore(context: Context) {
 
     @Synchronized fun saveDefaultAppRule(rule: AppRule) {
         check(preferences.edit().putString("default_app_rule", SyncJson.encodeToString(rule)).commit()) { "默认规则保存失败" }
+        mutableDefaultAppRule.value = rule
     }
 
     fun password(): String {
@@ -192,6 +195,7 @@ class SettingsStore(context: Context) {
         } }
         check(editor.commit()) { "配置保存失败，导入未完成" }
         mutable.value = load()
+        mutableDefaultAppRule.value = defaultAppRule()
     }
 
     private fun seal(value: String): String {
