@@ -97,17 +97,19 @@ data class ArchiveResult(val uploaded: Boolean, val deleted: Boolean, val source
 
 class ArchiveEngine(private val cloud: CloudGateway) {
     fun archive(
-        snapshot: File, originalName: String, relativePath: String = "", sourceIdentity: String,
-        remoteDirectory: String, deviceId: String, deviceName: String = "", ruleId: String,
+        snapshot: File, originalName: String, sourceIdentity: String,
+        remoteDirectory: String, deviceId: String, ruleId: String,
         deleteAfterVerify: Boolean,
         sourceStillMatches: (FileDigest) -> Boolean,
         deleteSource: () -> Boolean,
         stage: (String) -> Unit = {},
+        relativePath: String = "",
+        deviceName: String = "",
     ): ArchiveResult {
         val root = normalizeRemoteDirectory(remoteDirectory)
         stage("计算校验值")
         val expected = digest(snapshot)
-        val objectPath = remoteChildPath(root, relativePath.ifBlank { originalName })
+        val objectPath = remoteChildPath(root, "objects/${expected.sha256.take(2)}/${expected.sha256}/blob")
         val uploaded = cloud.uploadVerified(objectPath, snapshot, expected, stage)
         checkCancellation()
         val recordId = archiveRecordId(deviceId, ruleId, sourceIdentity, originalName, expected.sha256)

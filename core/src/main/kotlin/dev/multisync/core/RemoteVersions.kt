@@ -23,7 +23,11 @@ private const val MAX_RECORDS_PER_DIRECTORY = 30
  * @param parallelism how many PROPFIND/GET requests may run at once. The default is 1 (sequential) so
  *   unit tests and small trees stay deterministic; the app raises it to cut version-scan latency.
  */
-class RemoteVersionCatalog(private val cloud: CloudGateway, private val parallelism: Int = 1) {
+class RemoteVersionCatalog(
+    private val cloud: CloudGateway,
+    private val parallelism: Int = 1,
+    private val verifyApkExists: Boolean = false,
+) {
     fun read(parentPath: String, rulePaths: List<String> = emptyList(), progress: (Int, Int) -> Unit = { _, _ -> }): RemoteCatalog {
         return readSources(listOf(parentPath), rulePaths, progress)
     }
@@ -42,8 +46,8 @@ class RemoteVersionCatalog(private val cloud: CloudGateway, private val parallel
         directories.forEachIndexed { index, directory ->
             checkCancellation()
             val releasesPath = remoteChildPath(directory, "releases")
-            val apkNames = attempt(directory, problems) { cloud.list(directory) }.orEmpty()
-                .filter { !it.isDirectory }.map { it.name }.toSet()
+            val apkNames = if (verifyApkExists) attempt(directory, problems) { cloud.list(directory) }.orEmpty()
+                .filter { !it.isDirectory }.map { it.name }.toSet() else null
             val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
             recordCount += entries.size
             check(recordCount <= 20000) { "版本记录总数过多，请缩小读取范围" }
@@ -68,8 +72,10 @@ class RemoteVersionCatalog(private val cloud: CloudGateway, private val parallel
             checkCancellation()
             val releasesPath = remoteChildPath(directory, "releases")
             releasesByDir[index] = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
-            filesByDir[index] = attempt(directory, problems) { cloud.list(directory) }.orEmpty()
-                .filter { !it.isDirectory }.map { it.name }.toSet()
+            if (verifyApkExists) {
+                filesByDir[index] = attempt(directory, problems) { cloud.list(directory) }.orEmpty()
+                    .filter { !it.isDirectory }.map { it.name }.toSet()
+            }
             progress(listed.incrementAndGet(), directories.size)
         }
 
@@ -123,10 +129,12 @@ class RemoteVersionCatalog(private val cloud: CloudGateway, private val parallel
             check(release.schema == 1 && release.versionCode >= 0 && release.size > 0 && release.minSdk > 0 &&
                 release.signerDigests.isNotEmpty() && release.sha256.matches(Regex("[a-f0-9]{64}")) &&
                 isReleaseApkPath(directory, release)) { "发布记录无效或安装包路径不属于此目录" }
-            // A release whose APK was removed remotely must not appear as available.
-            val apkName = release.apkPath.substringAfterLast('/')
-            // A release APK may live at the top of the app folder (named) or under packages/ (content-addressed).
-            check((apkNames != null && apkNames.contains(apkName)) || cloud.exists(release.apkPath)) { "安装包已删除" }
+            if (verifyApkExists) {
+                // A release whose APK was removed remotely must not appear as available.
+                val apkName = release.apkPath.substringAfterLast('/')
+                // A release APK may live at the top of the app folder (named) or under packages/ (content-addressed).
+                check((apkNames != null && apkNames.contains(apkName)) || cloud.exists(release.apkPath)) { "安装包已删除" }
+            }
             CatalogRelease(directory, release)
         }
     }

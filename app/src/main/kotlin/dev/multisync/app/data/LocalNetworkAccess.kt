@@ -17,8 +17,8 @@ fun needsLocalNetwork(settings: Settings): Boolean {
     if (settings.sshEnabled) return true
     val host = settings.baseUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return false
     val octets = host.split('.').mapNotNull { it.toIntOrNull() }
-    return host == "localhost" || host.endsWith(".local") || host.endsWith(".lan") || host == "::1" ||
-        host.startsWith("fe80:") || host.startsWith("fc") && host.contains(':') || host.startsWith("fd") && host.contains(':') ||
-        octets.size == 4 && (octets[0] in setOf(10, 127) || octets[0] == 192 && octets[1] == 168 ||
-            octets[0] == 169 && octets[1] == 254 || octets[0] == 172 && octets[1] in 16..31)
+    return host.endsWith(".local") || host.endsWith(".lan") ||
+        host.startsWith("fe80:") || (host.startsWith("fc") && host.contains(':')) || (host.startsWith("fd") && host.contains(':')) ||
+        (octets.size == 4 && (octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) ||
+            (octets[0] == 169 && octets[1] == 254) || (octets[0] == 172 && octets[1] in 16..31)))
 }

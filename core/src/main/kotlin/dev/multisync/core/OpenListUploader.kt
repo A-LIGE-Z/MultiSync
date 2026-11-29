@@ -19,7 +19,6 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Call
-import okhttp3.Protocol
 import okio.BufferedSink
 
 class OpenListResponseException(val statusCode: Int, operation: String, detail: String = "") :
@@ -63,8 +62,6 @@ internal class OpenListUploader(
         ?.removePathSegment(davBase.pathSegments.lastIndex - 1)?.addPathSegment("api")?.addPathSegment("")?.build()
     private val transport = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .readTimeout(60, TimeUnit.SECONDS).callTimeout(3, TimeUnit.MINUTES).build()
-    private val nativeTransport = transport.newBuilder().protocols(listOf(Protocol.HTTP_1_1))
-        .readTimeout(15, TimeUnit.MINUTES).callTimeout(20, TimeUnit.MINUTES).build()
     private var chunkSize: Long? = null
     private var discovered = false
     private var token: String? = null
@@ -150,7 +147,7 @@ internal class OpenListUploader(
 
     private fun response(request: Request, operation: String): JsonElement? {
         checkCancellation()
-        val call = (if (request.url.encodedPath.endsWith("/fs/resumable")) nativeTransport else transport).newCall(request)
+        val call = transport.newCall(request)
         activeCalls.add(call)
         val owner = Thread.currentThread()
         val cancellation = cancellationTimer.scheduleAtFixedRate({ if (owner.isInterrupted) call.cancel() }, 250, 250, TimeUnit.MILLISECONDS)

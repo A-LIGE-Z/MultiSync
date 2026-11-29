@@ -107,9 +107,11 @@ class WebDavClient(
 
     private fun request(path: String): Request.Builder = authedBuilder(url(path))
 
-    // Space requests out a little and transparently retry transient rate limits (429/503/408),
-    // honouring Retry-After. Without this a single 429 (e.g. from Cloudflare) fails a whole rule.
+    // Space requests out a little and transparently retry transient rate limits/errors on non-PUT requests,
+    // honouring Retry-After. PUT failures propagate to uploadVerified/commitVerified so large uploads verify
+    // remote state instead of blindly re-uploading the entire payload.
     private fun execute(callClient: OkHttpClient, request: Request): okhttp3.Response {
+        val retryableMethod = request.method != "PUT"
         var attempts = 0
         while (true) {
             checkCancellation()
@@ -117,7 +119,7 @@ class WebDavClient(
                 callClient.newCall(request).execute()
             } catch (io: java.io.IOException) {
                 // Transient connection/TLS failures on high-latency or Cloudflare links: retry a couple of times.
-                if (attempts < 2) {
+                if (retryableMethod && attempts < 2) {
                     attempts++
                     try { Thread.sleep((600L shl (attempts - 1)) + (0L..400L).random()) } catch (e: InterruptedException) {
                         Thread.currentThread().interrupt(); throw java.io.InterruptedIOException("任务已取消")
@@ -127,7 +129,7 @@ class WebDavClient(
                 throw io
             }
             val code = response.code
-            if (code == 429 || code == 503 || code == 408 || (code in 520..527) || code == 500 || code == 502 || code == 504) {
+            if (retryableMethod && (code == 429 || code == 503 || code == 408 || (code in 520..527) || code == 500 || code == 502 || code == 504)) {
                 val retryAfterMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.let { it * 1000L }
                 if (attempts < 3) {
                     response.close()
@@ -173,10 +175,29 @@ class WebDavClient(
             } }
             output.toByteArray()
         }
-        // A Depth:0 PROPFIND on the exact URL returns the resource itself when it exists. Treat any
-        // response entry as "exists" — strict href/encoding matching caused false negatives (re-uploads).
+        val expected = url(path)
+        val expectedPath = URLDecoder.decode(expected.encodedPath.trimEnd('/').replace("+", "%2B"), "UTF-8")
         val responses = safeDocument(bytes).getElementsByTagNameNS("DAV:", "response")
-        return responses.length > 0
+        for (index in 0 until responses.length) {
+            val element = responses.item(index) as? Element ?: continue
+            val href = element.getElementsByTagNameNS("DAV:", "href").item(0)?.textContent ?: continue
+            val resolved = expected.resolve(href) ?: continue
+            if (resolved.scheme != expected.scheme || resolved.host != expected.host || resolved.port != expected.port) continue
+            val actualPath = URLDecoder.decode(resolved.encodedPath.trimEnd('/').replace("+", "%2B"), "UTF-8")
+            if (actualPath != expectedPath) continue
+            val propstats = element.getElementsByTagNameNS("DAV:", "propstat")
+            if (propstats.length > 0) {
+                for (p in 0 until propstats.length) {
+                    val propstat = propstats.item(p) as? Element ?: continue
+                    val status = propstat.getElementsByTagNameNS("DAV:", "status").item(0)?.textContent ?: ""
+                    if (status.contains(" 200 ")) return true
+                }
+            } else {
+                val status = element.getElementsByTagNameNS("DAV:", "status").item(0)?.textContent ?: ""
+                if (status.contains(" 200 ")) return true
+            }
+        }
+        return false
     }
 
     fun checkConnection() {

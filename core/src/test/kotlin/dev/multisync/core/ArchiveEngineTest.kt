@@ -7,6 +7,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ArchiveEngineTest {
+    private fun recordKeys(cloud: FakeCloud) = cloud.objects.keys.filter {
+        (it.startsWith("records/") || it.contains("/records/")) && !it.endsWith("/index.json")
+    }
+
     @Test fun rootDirectoryArchivesAreVerifiedAndDeduplicatedWithoutAnExtraPathPrefix() {
         val cloud = FakeCloud()
         val file = snapshot()
@@ -18,8 +22,28 @@ class ArchiveEngineTest {
             assertFalse(result.uploaded)
             assertTrue(result.deleted)
             assertEquals(1, cloud.contentUploads)
-            assertEquals(2, cloud.objects.keys.count { it.startsWith("records/") })
+            assertEquals(2, recordKeys(cloud).size)
         } finally { file.delete() }
+    }
+
+    @Test fun sameFilenameWithDifferentContentPreservesBothBackupsWithoutOverwriting() {
+        val cloud = FakeCloud()
+        val first = Files.createTempFile("backup-v1", ".bin").toFile().apply { writeText("backup version 1") }
+        val second = Files.createTempFile("backup-v2", ".bin").toFile().apply { writeText("backup version 2") }
+        try {
+            val engine = ArchiveEngine(cloud)
+            val r1 = engine.archive(first, "backup.zip", "1", "backups", "device-a", "rule", true, { true }, { true })
+            val r2 = engine.archive(second, "backup.zip", "2", "backups", "device-b", "rule", true, { true }, { true })
+            assertNotEquals(r1.objectPath, r2.objectPath)
+            assertTrue(r1.uploaded && r2.uploaded)
+            assertEquals(2, cloud.contentUploads)
+            assertArrayEquals("backup version 1".toByteArray(), cloud.objects[r1.objectPath])
+            assertArrayEquals("backup version 2".toByteArray(), cloud.objects[r2.objectPath])
+            assertEquals(2, recordKeys(cloud).size)
+        } finally {
+            first.delete()
+            second.delete()
+        }
     }
 
     private class FakeCloud : CloudGateway {
@@ -110,7 +134,7 @@ class ArchiveEngineTest {
             assertFalse(result.uploaded)
             assertTrue(result.deleted)
             assertEquals(1, cloud.contentUploads)
-            assertEquals(2, cloud.objects.keys.count { it.contains("/records/") })
+            assertEquals(2, recordKeys(cloud).size)
         } finally { file.delete() }
     }
 
@@ -185,7 +209,7 @@ class ArchiveEngineTest {
             val result = engine.archive(file, "backup.zip", "1", "backups", "device", "rule", true, { true }, { true })
             assertTrue(result.deleted)
             assertEquals(1, cloud.contentUploads)
-            assertEquals(1, cloud.objects.keys.count { it.contains("/records/") })
+            assertEquals(1, recordKeys(cloud).size)
         } finally { file.delete() }
     }
 
@@ -197,7 +221,7 @@ class ArchiveEngineTest {
             engine.archive(file, "old.zip", "stable-document-id", "backups", "device", "rule", false, { true }, { true })
             engine.archive(file, "new.zip", "stable-document-id", "backups", "device", "rule", true, { true }, { true })
             assertEquals(1, cloud.contentUploads)
-            assertEquals(2, cloud.objects.keys.count { it.contains("/records/") })
+            assertEquals(2, recordKeys(cloud).size)
         } finally { file.delete() }
     }
 
@@ -207,7 +231,7 @@ class ArchiveEngineTest {
         try {
             val engine = ArchiveEngine(cloud)
             engine.archive(file, "backup.zip", "1", "backups", "device", "rule", false, { true }, { true })
-            val path = cloud.objects.keys.single { it.contains("/records/") }
+            val path = recordKeys(cloud).single()
             cloud.objects[path] = "{incomplete".toByteArray()
             val result = engine.archive(file, "backup.zip", "1", "backups", "device", "rule", true, { true }, { true })
             assertTrue(result.deleted)

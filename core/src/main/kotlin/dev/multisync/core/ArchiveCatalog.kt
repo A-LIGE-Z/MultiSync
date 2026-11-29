@@ -8,7 +8,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
 
 data class ArchivedFile(val directory: String, val record: ArchiveRecord)
 
@@ -50,26 +49,17 @@ class RemoteArchiveCatalog(private val cloud: CloudGateway, private val parallel
                     covered.add(archiveRecordId(record.deviceId, record.ruleId, record.sourceIdentity, record.originalName, record.sha256))
                 }
             }
-            var readMissing = false
             entries.forEach { entry ->
                 checkCancellation()
                 if (entry.name.removeSuffix(".json") in covered) return@forEach
                 val path = remoteChildPath(devicePath, entry.name)
                 try {
                     val record = SyncJson.decodeFromString<ArchiveRecord>(cloud.readBytes(path, 256 * 1024).toString(Charsets.UTF_8))
-                    if (record.originalName.isNotBlank()) { deviceRecords.add(record); readMissing = true }
+                    if (record.originalName.isNotBlank()) deviceRecords.add(record)
                 } catch (timeout: InterruptedIOException) { checkCancellation(); problems.add(CatalogProblem(path, timeout.message ?: "读取超时")) }
                 catch (exception: Exception) { checkCancellation(); problems.add(CatalogProblem(path, exception.message?.take(180) ?: "读取失败")) }
             }
             deviceRecords.forEach { files.add(ArchivedFile(root, it)) }
-            // Heal the per-device index when it was missing or incomplete (best-effort).
-            if (indexed == null || readMissing) {
-                runCatching {
-                    val all = deviceRecords.distinctBy { archiveRecordId(it.deviceId, it.ruleId, it.sourceIdentity, it.originalName, it.sha256) }
-                        .sortedByDescending { it.archivedAt }.take(2000)
-                    cloud.commitVerified(indexPath, SyncJson.encodeToString(all).toByteArray())
-                }
-            }
             progress(done.incrementAndGet(), total)
         }
         val distinct = files.distinctBy { it.directory + "|" + it.record.sha256 + "|" + it.record.originalName + "|" + it.record.archivedAt }

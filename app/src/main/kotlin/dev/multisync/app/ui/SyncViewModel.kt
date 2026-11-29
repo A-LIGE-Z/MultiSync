@@ -176,7 +176,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             if (compareVersion(tagVer, current) <= 0) return@launch
             if (tagVer == app.settings.ignoredUpdateVersion()) return@launch
             if (info.apkUrl == null) return@launch
-            mutableUpdatePrompt.value = AppUpdateState(latest = tagVer, url = info.apkUrl, name = info.apkName.orEmpty())
+            val state = AppUpdateState(latest = tagVer, url = info.apkUrl, name = info.apkName.orEmpty())
+            mutableAppUpdate.value = state
+            mutableUpdatePrompt.value = state
         }
     }
 
@@ -315,18 +317,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Keep backup-folder APK list in sync with rule changes (avoid stale entries from old folders).
         viewModelScope.launch { dao.observeRules().collect { runCatching { scanBackupApks(force = true) } } }
-        // On launch show local cache only (no network). Remote refresh happens on a 60s timer or manual refresh.
+        // On launch show local cache only (no network). Pages trigger on-demand refresh with staleness guard.
         viewModelScope.launch {
             if (settings.value.baseUrl.isNotBlank()) { showCachedArchivedFiles(); showCachedVersions() }
-        }
-        viewModelScope.launch {
-            while (true) {
-                delay(60_000)
-                if (settings.value.baseUrl.isNotBlank()) {
-                    runCatching { loadRemoteVersions(force = true, silent = true) }
-                    runCatching { loadArchivedFiles(force = true, silent = true) }
-                }
-            }
         }
     }
 
@@ -410,7 +403,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                             tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        val catalog = RemoteVersionCatalog(cloud, parallelism = 4).readSources(roots, rulePaths) { done, total ->
+                        val catalog = RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true).readSources(roots, rulePaths) { done, total ->
                             if (!silent && generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(completedDirectories = done, totalDirectories = total)
                         }
                         fetchedVersions = catalog.versions
@@ -984,7 +977,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("导出时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now)}")
             appendLine("应用版本: $versionName (${app.packageName})")
             appendLine("设备名称: ${settings.value.deviceName}")
-            appendLine("OpenList: ${settings.value.baseUrl}  用户: ${settings.value.username}")
+            appendLine("OpenList: ${if (settings.value.baseUrl.isBlank()) "未配置" else "[已配置，已脱敏]"}")
             appendLine("软件上传目录: ${settings.value.softwareUploadPath}")
             appendLine("文件上传目录: ${settings.value.fileUploadPath}")
             appendLine("日志条数: ${logs.size}")
@@ -1103,6 +1096,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun prepareInstallUri(uri: Uri, name: String): Uri = withContext(Dispatchers.IO) {
+        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+        app.cacheDir.listFiles { _, fileName -> fileName.startsWith("install-") && fileName.endsWith(".apk") }
+            ?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
         val temp = File(app.cacheDir, "install-" + System.currentTimeMillis() + ".apk")
         val stream = when (uri.scheme) {
             "content" -> runCatching { app.contentResolver.openInputStream(uri) }.getOrNull()
@@ -1165,20 +1161,32 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Downloads the discovered update APK and opens the system installer. */
-    fun downloadAndInstallUpdate() = action {
-        val state = mutableAppUpdate.value
-        if (state.url.isBlank()) { notify("请先检查更新"); return@action }
-        notify("正在下载更新 ${state.latest}…")
+    /** Downloads the discovered update APK, verifies its package identity and signature, then opens the installer. */
+    fun downloadAndInstallUpdate(target: AppUpdateState = mutableAppUpdate.value) = action {
+        if (target.url.isBlank()) { notify("请先检查更新"); return@action }
+        require(target.url.startsWith("https://")) { "更新地址必须使用 HTTPS" }
+        notify("正在下载更新 ${target.latest}…")
         val file = withContext(Dispatchers.IO) {
             val client = OkHttpClient.Builder().build()
-            val request = Request.Builder().url(state.url).header("User-Agent", "MultiSync").build()
-            client.newCall(request).execute().use { response ->
-                check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
-                val out = File(app.cacheDir, "update-${state.latest.ifBlank { "latest" }}.apk")
-                val input = response.body?.byteStream() ?: error("下载响应为空")
-                input.use { source -> out.outputStream().use { sink -> source.copyTo(sink) } }
+            val request = Request.Builder().url(target.url).header("User-Agent", "MultiSync").build()
+            val out = File(app.cacheDir, "update-${sanitizeFileName(target.latest.ifBlank { "latest" })}.apk")
+            try {
+                client.newCall(request).execute().use { response ->
+                    check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
+                    val input = response.body?.byteStream() ?: error("下载响应为空")
+                    input.use { source -> out.outputStream().use { sink -> source.copyTo(sink) } }
+                }
+                val current = app.coordinator.packageInfo(app.packageName)
+                val downloaded = app.coordinator.archiveInfo(out) ?: error("更新安装包无效或已损坏")
+                check(downloaded.packageName == app.packageName) { "更新包包名不匹配，已拒绝安装" }
+                check(app.coordinator.version(downloaded) > app.coordinator.version(current)) { "更新包版本不高于当前版本，已取消安装" }
+                val expectedSigners = app.coordinator.signers(current)
+                val downloadedSigners = app.coordinator.signers(downloaded)
+                check(expectedSigners.isNotEmpty() && downloadedSigners == expectedSigners) { "更新包签名与当前应用不一致，已拒绝安装" }
                 out
+            } catch (exception: Exception) {
+                out.delete()
+                throw exception
             }
         }
         val uri = FileProvider.getUriForFile(app, app.packageName + ".fileprovider", file)
@@ -1187,7 +1195,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         app.startActivity(intent)
-        notify("已下载更新，正在打开安装器…")
+        notify("已校验更新包，正在打开安装器…")
     }
 
     private fun fetchLatestRelease(): ReleaseInfo? {

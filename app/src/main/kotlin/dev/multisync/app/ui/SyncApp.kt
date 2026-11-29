@@ -142,7 +142,7 @@ fun SyncApp(model: SyncViewModel) {
         android.app.AlertDialog.Builder(appContext)
             .setTitle("发现新版本 ${prompt.latest}")
             .setMessage("GitHub 上有新版本${if (current.isNotBlank()) "（当前 $current）" else ""}。是否立即更新？忽略本次后，等更高的新版本再提示。")
-            .setPositiveButton("立即更新") { _, _ -> model.dismissUpdatePrompt(); model.downloadAndInstallUpdate() }
+            .setPositiveButton("立即更新") { _, _ -> model.dismissUpdatePrompt(); model.downloadAndInstallUpdate(prompt) }
             .setNegativeButton("忽略本次更新") { _, _ -> model.ignoreUpdate(prompt.latest) }
             .setCancelable(false)
             .show()
@@ -382,6 +382,7 @@ private fun OverviewPage(settings: Settings, appCount: Int, backupCount: Int, lo
 private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> Unit,
     viewVersion: (String) -> Unit, openRecords: (String) -> Unit, uploadLocal: (AppRule) -> Unit, editRule: (AppRule) -> Unit) {
     val state by model.remoteVersions.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
     val downloads by model.apkDownloads.collectAsStateWithLifecycle()
     val uploading by model.uploadingRules.collectAsStateWithLifecycle()
@@ -405,7 +406,13 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
     }
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"), model::startApkDownload)
     val locale = LocalConfiguration.current.locales[0]
-    LaunchedEffect(Unit) { model.observeApkDownloads(); model.loadInstalledApps(force = true); model.showCachedVersions(); model.scanBackupApks() }
+    LaunchedEffect(settings.baseUrl) {
+        model.observeApkDownloads()
+        model.loadInstalledApps(force = true)
+        model.showCachedVersions()
+        model.scanBackupApks()
+        if (settings.baseUrl.isNotBlank()) model.loadRemoteVersions(force = false, silent = true)
+    }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (transferState.active && transferState.scope != SyncScope.BACKUPS) { item { TransferCard(transferState) } }
@@ -784,7 +791,10 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     val baseFiles = if (activeRule != null) state.files.filter { it.directory == activeRule.second } else state.files
     val locale = LocalConfiguration.current.locales[0]
     var folder by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(Unit) { model.showCachedArchivedFiles() }
+    LaunchedEffect(settings.baseUrl) {
+        model.showCachedArchivedFiles()
+        if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = false, silent = true)
+    }
     fun relOf(f: ArchivedFile): String = f.record.relativePath.ifBlank { f.record.originalName }
     fun dirOf(rel: String): String = rel.substringBeforeLast('/', "")
     fun nameOf(rel: String): String = rel.substringAfterLast('/')
@@ -1336,7 +1346,7 @@ private fun AboutPage(model: SyncViewModel) {
                 Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
             }
             Spacer(Modifier.height(14.dp))
-            AppText("支持单 APK 同步与共享目录备份。仅“自动安装”需要 Root，其余功能均无需 Root；分包安装和自动恢复尚未开放。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("支持单 APK 同步、共享目录归档与远端文件浏览；“自动安装”与应用私有数据备份/恢复需要 Root，其余功能均无需 Root；分包安装尚未开放。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow("检查更新", when {
@@ -1349,7 +1359,7 @@ private fun AboutPage(model: SyncViewModel) {
             if (update.url.isNotBlank()) {
                 GroupDivider()
                 Column(Modifier.padding(16.dp)) {
-                    ActionButton("下载并安装 ${update.latest}", model::downloadAndInstallUpdate, Modifier.fillMaxWidth())
+                    ActionButton("下载并安装 ${update.latest}", { model.downloadAndInstallUpdate(update) }, Modifier.fillMaxWidth())
                 }
             }
         }
