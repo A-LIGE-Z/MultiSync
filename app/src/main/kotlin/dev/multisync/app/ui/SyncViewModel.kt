@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
@@ -1562,7 +1563,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 part.delete()
                                 throw e
                             }
-                            runCatching {
+                            runBlocking { runCatching {
                                 dao.addTransfer(
                                     TransferRecord(
                                         direction = "download",
@@ -1574,7 +1575,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                         detail = Uri.fromFile(dest).toString(),
                                     ),
                                 )
-                            }
+                            } }
                             FileProvider.getUriForFile(app, app.packageName + ".fileprovider", dest) to ManagedStorage.label(dest)
                         } else if (Build.VERSION.SDK_INT >= 29) {
                             val values = ContentValues().apply {
@@ -1597,7 +1598,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 runCatching { resolver.delete(savedUri, null, null) }
                                 throw e
                             }
-                            runCatching {
+                            runBlocking { runCatching {
                                 dao.addTransfer(
                                     TransferRecord(
                                         direction = "download",
@@ -1609,7 +1610,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                         detail = savedUri.toString(),
                                     ),
                                 )
-                            }
+                            } }
                             savedUri to "Download/${ManagedStorage.FOLDER_NAME}/$fileName"
                         } else {
                             error("请先在「设置 → 文件访问权限」授权，再下载更新到 Download/${ManagedStorage.FOLDER_NAME}")
