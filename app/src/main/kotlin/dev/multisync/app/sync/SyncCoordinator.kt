@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import dev.multisync.app.SyncApplication
 import dev.multisync.app.data.Observation
+import dev.multisync.app.data.Settings
 import dev.multisync.app.data.TaskLog
 import dev.multisync.app.data.TransferRecord
 import dev.multisync.app.data.BackupStorage
@@ -422,8 +423,6 @@ class SyncCoordinator(private val application: SyncApplication) {
                     currentCoroutineContext().ensureActive()
                     currentFile(SyncScope.APPS, rule.name, "", stage = "读取软件信息")
                     try {
-                        val rule = SyncJson.decodeFromString<AppRule>(entity.payload)
-                        name = rule.name
                         if (rule.enabled) {
                             stats.softwareChecked.incrementAndGet()
                             val label = packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
@@ -431,7 +430,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                             val path = appUploadPath(named, settings.softwareUploadPath)
                             val resolvedRule = named.copy(remotePath = path)
                             if (resolvedRule.publish || resolvedRule.subscribe) {
-                                syncApp(resolvedRule, cloud, settings.deviceId,
+                                syncApp(resolvedRule, cloud, settings,
                                     listOf(path),
                                     (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank),
                                     stats, runId)
