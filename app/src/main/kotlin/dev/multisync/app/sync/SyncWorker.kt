@@ -77,12 +77,13 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
             SyncScope.ALL -> "正在检查软件更新和备份文件"
         }
         val notificationId = if (scope == SyncScope.BACKUPS) 1003 else 1001
+        val progress = state?.takeIf { it.active && !it.cancelling }?.let { it.round?.fraction ?: it.currentFileTransfer()?.fraction }
         val notification = builder.setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
             .setContentText(state?.takeIf { it.active }?.let { task ->
-                listOf(task.taskStatusLabel(), task.fileName.ifBlank { task.ruleName }).filter(String::isNotBlank).joinToString(" · ")
+                listOfNotNull(task.roundProgressLabel(), task.taskStatusLabel(), task.fileName.ifBlank { task.ruleName })
+                    .filter(String::isNotBlank).joinToString(" · ")
             } ?: defaultText)
-            .setProgress(100, state?.takeUnless { it.cancelling }?.network?.fraction?.let { (it * 100).toInt() } ?: 0,
-                state?.cancelling != true && state?.network?.fraction == null)
+            .setProgress(100, progress?.let { (it * 100).toInt() } ?: 0, state?.cancelling != true && progress == null)
             .setContentIntent(PendingIntent.getActivity(applicationContext, notificationId, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
             .setOnlyAlertOnce(true).setOngoing(true).build()
         return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)

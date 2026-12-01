@@ -127,7 +127,6 @@ fun CloudGateway.uploadPrivateDataBackup(
     val encoded = SyncJson.encodeToString(record).toByteArray()
     stage("提交私有目录备份记录")
     commitVerified(recordPath, encoded)
-    check(readBytes(recordPath).contentEquals(encoded)) { "私有目录备份记录校验失败" }
 }
 
 fun CloudGateway.downloadPrivateDataBackup(

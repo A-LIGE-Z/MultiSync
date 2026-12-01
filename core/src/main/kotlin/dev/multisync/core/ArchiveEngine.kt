@@ -17,7 +17,10 @@ interface CloudGateway {
     fun copyFile(source: String, destination: String): Boolean = false
 }
 
-fun digest(stream: InputStream): FileDigest {
+fun digest(stream: InputStream): FileDigest = copyAndDigest(stream)
+
+/** Calculates the integrity digest while optionally writing the bytes to a private snapshot. */
+fun copyAndDigest(stream: InputStream, destination: java.io.OutputStream? = null): FileDigest {
     val sha = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(128 * 1024)
     var count = 0L
@@ -26,6 +29,7 @@ fun digest(stream: InputStream): FileDigest {
         val read = stream.read(buffer)
         if (read < 0) break
         if (read == 0) continue
+        destination?.write(buffer, 0, read)
         sha.update(buffer, 0, read)
         count += read
     }
@@ -89,6 +93,7 @@ fun CloudGateway.commitVerified(path: String, bytes: ByteArray) {
         if (exception !is java.io.IOException && !(exception is WebDavResponseException && (exception.statusCode >= 500 || exception.statusCode == 423))) throw exception
         try { check(readBytes(path).contentEquals(bytes)) { "记录内容不完整" } }
         catch (verification: Exception) { exception.addSuppressed(verification); throw exception }
+        return // The ambiguous response has already been resolved by an exact read-back.
     }
     check(readBytes(path).contentEquals(bytes)) { "记录提交校验失败，本地文件已保留" }
 }
@@ -101,14 +106,18 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         remoteDirectory: String, deviceId: String, ruleId: String,
         deleteAfterVerify: Boolean,
         sourceStillMatches: (FileDigest) -> Boolean,
-        deleteSource: () -> Boolean,
+        deleteSource: (FileDigest) -> Boolean,
         stage: (String) -> Unit = {},
         relativePath: String = "",
         deviceName: String = "",
+        snapshotDigest: FileDigest? = null,
     ): ArchiveResult {
         val root = normalizeRemoteDirectory(remoteDirectory)
-        stage("计算校验值")
-        val expected = digest(snapshot)
+        val expected = snapshotDigest ?: run {
+            stage("计算校验值")
+            digest(snapshot)
+        }
+        check(snapshot.length() == expected.size) { "暂存文件大小已变化，本地文件已保留" }
         val objectPath = remoteChildPath(root, "objects/${expected.sha256.take(2)}/${expected.sha256}/blob")
         val uploaded = cloud.uploadVerified(objectPath, snapshot, expected, stage)
         checkCancellation()
@@ -127,8 +136,6 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         if (previous?.copy(archivedAt = record.archivedAt) != record) {
             cloud.commitVerified(recordPath, SyncJson.encodeToString(record).toByteArray())
         }
-        val committed = SyncJson.decodeFromString<ArchiveRecord>(cloud.readBytes(recordPath).toString(Charsets.UTF_8))
-        check(committed.copy(archivedAt = record.archivedAt) == record) { "来源记录校验失败，本地文件已保留" }
         // Maintain a lightweight per-device index so listing is a couple of requests instead of one per record.
         runCatching {
             val indexPath = remoteChildPath(root, "records/$deviceId/index.json")
@@ -146,7 +153,7 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         if (!sourceStillMatches(expected)) return ArchiveResult(uploaded, false, true, objectPath)
         checkCancellation()
         stage("清理本地文件")
-        check(deleteSource()) { "远端已归档，本地清理失败，稍后重试" }
+        check(deleteSource(expected)) { "远端已归档，本地清理失败，稍后重试" }
         return ArchiveResult(uploaded, true, false, objectPath)
     }
 }

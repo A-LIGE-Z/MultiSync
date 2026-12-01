@@ -70,6 +70,8 @@ private class RunStats {
 class SyncCoordinator(private val application: SyncApplication) {
     private val dao get() = application.database.dao()
     private val appsMutex = Mutex()
+    // Only used while appsMutex is held. Kept separate by connection and directory selection.
+    private val syncVersionRecords = LinkedHashMap<List<String>, Map<String, CachedReleaseRecord>>(16, 0.75f, true)
     private val backupsMutex = Mutex()
     private val taskLock = Any()
     private val activeTasks = mutableMapOf<SyncScope, RunningSyncTask>()
@@ -198,6 +200,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         manualDownload: Boolean = false,
         direction: TransferDirection = if (manualDownload) TransferDirection.DOWNLOAD else TransferDirection.UPLOAD,
         category: String = "",
+        stage: String = "准备文件",
     ) {
         val resolvedCategory = category.ifBlank {
             when {
@@ -212,14 +215,19 @@ class SyncCoordinator(private val application: SyncApplication) {
             fileName = file,
             fileIndex = index,
             fileCount = count,
-            stage = "准备文件",
+            stage = stage,
             manualDownload = manualDownload,
             scope = scope,
             direction = direction,
             category = previous.category.takeIf { previous.active && it != "软件安装包" } ?: resolvedCategory,
             canCancel = previous.active && previous.canCancel,
             cancelling = previous.active && previous.cancelling,
+            round = previous.round.takeIf { previous.active && !manualDownload },
         ) }
+    }
+
+    private fun updateRound(scope: SyncScope, total: Int, handled: Int, issues: Int) {
+        updateTransfer(scope) { if (it.cancelling) it else it.copy(round = SyncRoundProgress(total, handled, issues)) }
     }
 
     private fun setStage(scope: SyncScope, stage: String) {
@@ -359,7 +367,11 @@ class SyncCoordinator(private val application: SyncApplication) {
     suspend fun log(name: String, stage: String, message: String = "", level: String = "info", runId: Long = 0L, scope: SyncScope? = null) {
         mutableStatus.value = if (name.isBlank()) stage else "$name · $stage"
         if (scope != null) {
-            updateTransfer(scope) { it.copy(stage = stage, error = if (level == "error") message.ifBlank { stage } else it.error) }
+            updateTransfer(scope) {
+                val noLongerTransferring = stage.contains("提交") || stage == "检查本地文件" || stage == "清理本地文件"
+                it.copy(stage = stage, network = if (noLongerTransferring) null else it.network,
+                    error = if (level == "error") message.ifBlank { stage } else it.error)
+            }
         }
         dao.addLog(TaskLog(ruleName = name, stage = stage, message = message, level = level, runId = runId))
         dao.trimLogs()
@@ -395,11 +407,20 @@ class SyncCoordinator(private val application: SyncApplication) {
                     onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
                     onUploadEvent = { stage, message -> runBlocking { log(mutableAppsTransfer.value.ruleName, stage, message, runId = runId, scope = SyncScope.APPS) } },
                     secureTunnel = tunnel != null, callListener = task)
-                var failures = false
+                var issues = 0
                 val defaultRule = application.settings.defaultAppRule()
-                val appRules = dao.rules().filter { it.kind == "app" }
-                for (entity in appRules) {
-                    var name = "软件规则"
+                val appRules = dao.rules().filter { it.kind == "app" }.mapNotNull { entity ->
+                    try { SyncJson.decodeFromString<AppRule>(entity.payload).takeIf { it.enabled } }
+                    catch (exception: Exception) {
+                        issues++
+                        log("软件规则", "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS)
+                        null
+                    }
+                }
+                updateRound(SyncScope.APPS, appRules.size, 0, issues)
+                for ((index, rule) in appRules.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    currentFile(SyncScope.APPS, rule.name, "", stage = "读取软件信息")
                     try {
                         val rule = SyncJson.decodeFromString<AppRule>(entity.payload)
                         name = rule.name
@@ -420,8 +441,10 @@ class SyncCoordinator(private val application: SyncApplication) {
                             }
                         }
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (exception: Exception) { failures = true; log(name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS) }
+                    catch (exception: Exception) { issues++; log(rule.name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.APPS) }
+                    updateRound(SyncScope.APPS, appRules.size, index + 1, issues)
                 }
+                val failures = issues > 0
                 val privateSuffix = if (stats.privateDataBackedUp.get() > 0) " · 私有目录备份 ${stats.privateDataBackedUp.get()} 个" else ""
                 log("软件检查", "本轮汇总",
                     "检查软件 ${stats.softwareChecked.get()} 个 · 更新软件 ${stats.softwareUpdated.get()} 个$privateSuffix", "info", runId = runId, scope = SyncScope.APPS)
@@ -456,20 +479,26 @@ class SyncCoordinator(private val application: SyncApplication) {
                     onTransfer = { networkProgress(SyncScope.BACKUPS, it) }, preferOpenListUpload = true,
                     onUploadEvent = { stage, message -> runBlocking { log(mutableBackupsTransfer.value.ruleName, stage, message, runId = runId, scope = SyncScope.BACKUPS) } },
                     secureTunnel = tunnel != null, callListener = task)
-                var failures = false
-                val backupRules = dao.rules().filter { it.kind == "backup" }
-                for (entity in backupRules) {
-                    var name = "备份规则"
-                    try {
-                        val rule = SyncJson.decodeFromString<BackupRule>(entity.payload)
-                        name = rule.name
-                        if (rule.enabled) {
-                            currentFile(SyncScope.BACKUPS, rule.name, "扫描备份目录", 0, 0)
-                            syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId, stats, runId)
-                        }
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (exception: Exception) { failures = true; log(name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS) }
+                var issues = 0
+                val backupRules = dao.rules().filter { it.kind == "backup" }.mapNotNull { entity ->
+                    try { SyncJson.decodeFromString<BackupRule>(entity.payload).takeIf { it.enabled } }
+                    catch (exception: Exception) {
+                        issues++
+                        log("备份规则", "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS)
+                        null
+                    }
                 }
+                updateRound(SyncScope.BACKUPS, backupRules.size, 0, issues)
+                for ((index, rule) in backupRules.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    currentFile(SyncScope.BACKUPS, rule.name, "", 0, 0, stage = "扫描备份目录")
+                    try {
+                        syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId, stats, runId)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (exception: Exception) { issues++; log(rule.name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS) }
+                    updateRound(SyncScope.BACKUPS, backupRules.size, index + 1, issues)
+                }
+                val failures = issues > 0
                 log("文件备份", "本轮汇总",
                     "发现文件夹 ${stats.foldersFound.size} 个、文件 ${stats.filesFound.get()} 个 · 上传文件夹 ${stats.foldersUploaded.size} 个、文件 ${stats.filesUploaded.get()} 个", "info", runId = runId, scope = SyncScope.BACKUPS)
                 log("文件备份", if (failures) "文件备份完成，部分任务待重试" else "文件备份检查完成", level = if (failures) "error" else "success", runId = runId, scope = SyncScope.BACKUPS)
@@ -513,6 +542,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         val observed = dao.observation(key)
         val size = initial.size
         val modified = initial.modified
+        currentFile(SyncScope.BACKUPS, rule.name, name, index + 1, total, stage = "检查文件是否写完")
         if (size <= 0) return false
         stats.filesFound.incrementAndGet()
         if (relativeDir.isNotBlank()) stats.foldersFound.add(rule.id + ":" + relativeDir)
@@ -524,13 +554,13 @@ class SyncCoordinator(private val application: SyncApplication) {
             waiting.incrementAndGet()
             return false
         }
-        currentFile(SyncScope.BACKUPS, rule.name, name, index + 1, total)
+        setStage(SyncScope.BACKUPS, "准备本地副本")
         val snapshot = File.createTempFile("backup-", ".snapshot", application.cacheDir)
         try {
             val result = runInterruptible(Dispatchers.IO) {
                 check(StatFs(application.cacheDir.path).availableBytes > size + 32L * 1024 * 1024) { "暂存空间不足，本地文件已保留" }
-                source.open().use { input -> snapshot.outputStream().use { output -> copyStream(input, output) } }
-                check(source.stat() == initial && snapshot.length() == size) { "备份文件仍在变化，稍后重试" }
+                val snapshotDigest = source.open().use { input -> snapshot.outputStream().use { output -> copyAndDigest(input, output) } }
+                check(source.stat() == initial && snapshotDigest.size == size) { "备份文件仍在变化，稍后重试" }
                 val matches: (FileDigest) -> Boolean = { expected ->
                     runCatching { source.stat() == initial && source.open().use(::digest) == expected }.getOrDefault(false)
                 }
@@ -539,7 +569,8 @@ class SyncCoordinator(private val application: SyncApplication) {
                     remoteDirectory = rule.remotePath, deviceId = deviceId, deviceName = application.settings.state.value.deviceName, ruleId = rule.id,
                     deleteAfterVerify = rule.deleteAfterVerify,
                     sourceStillMatches = matches,
-                    deleteSource = { matches(digest(snapshot)) && source.delete() },
+                    deleteSource = { expected -> matches(expected) && source.delete() },
+                    snapshotDigest = snapshotDigest,
                     stage = { runBlocking { log(rule.name, it, name, runId = runId, scope = SyncScope.BACKUPS) } },
                 )
             }
@@ -648,7 +679,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                 tunnel != null || connection.allowHttp, onTransfer = { networkProgress(SyncScope.APPS, it) }, preferOpenListUpload = true,
                 onUploadEvent = { stage, message -> runBlocking { log(resolvedRule.name, stage, message, runId = runId, scope = SyncScope.APPS) } }, secureTunnel = tunnel != null, callListener = task)
-            syncApp(resolvedRule, cloud, connection.deviceId, emptyList(), emptyList(), stats, runId)
+            syncApp(resolvedRule, cloud, connection, emptyList(), emptyList(), stats, runId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
@@ -829,16 +860,23 @@ class SyncCoordinator(private val application: SyncApplication) {
         }
     }
 
-    private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, deviceId: String, sources: List<String>, legacyPaths: List<String>, stats: RunStats, runId: Long) {
+    private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, connection: Settings, sources: List<String>, legacyPaths: List<String>, stats: RunStats, runId: Long) {
+        val deviceId = connection.deviceId
         validatePackageName(rule.packageName)
         val root = normalizeRemotePath(rule.remotePath)
         val installed = packageInfo(rule.packageName)
         val applicationName = rule.applicationName.ifBlank { rule.name }
         val exportName = apkFileName(applicationName, installed.versionName.orEmpty(), version(installed))
-        currentFile(SyncScope.APPS, rule.name, exportName)
-        setStage(SyncScope.APPS, "读取远端版本与对比")
-        // Read the remote catalog ONCE and reuse it for both the publish comparison and the update check.
-        val catalog = runInterruptible(Dispatchers.IO) { RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true).readSources(sources, legacyPaths) }
+        currentFile(SyncScope.APPS, rule.name, "", stage = "读取远端版本与对比")
+        val target = listOf(apkConnectionKey(connection), rule.packageName, sources.sorted().joinToString("\u0000"), legacyPaths.sorted().joinToString("\u0000"))
+        val cached = syncVersionRecords[target].orEmpty()
+        val catalog = runInterruptible(Dispatchers.IO) {
+            RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true, previousRecords = cached).readSources(sources, legacyPaths)
+        }
+        if (catalog.recordCache.size in 1..256) {
+            syncVersionRecords[target] = catalog.recordCache
+            if (syncVersionRecords.size > 16) syncVersionRecords.remove(syncVersionRecords.keys.first())
+        } else syncVersionRecords.remove(target)
         if (rule.publish) {
             val remoteMaxVersion = catalog.versions.filter { it.release.packageName == rule.packageName }.maxOfOrNull { it.release.versionCode }
             if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
@@ -846,6 +884,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             } else {
                 check(installed.applicationInfo?.splitSourceDirs.isNullOrEmpty()) { "此软件使用分包安装，首版暂不发布分包；请使用官方通用 APK" }
                 val originalApk = File(checkNotNull(installed.applicationInfo?.sourceDir))
+                currentFile(SyncScope.APPS, rule.name, exportName, stage = "准备本地副本")
                 val temporary = runInterruptible(Dispatchers.IO) {
                     check(StatFs(application.cacheDir.path).availableBytes > originalApk.length() + 32L * 1024 * 1024) { "APK 暂存空间不足" }
                     val temp = File.createTempFile("export-", ".apk", application.cacheDir)
@@ -888,7 +927,6 @@ class SyncCoordinator(private val application: SyncApplication) {
                             )
                             val encoded = SyncJson.encodeToString(release).toByteArray()
                             cloud.commitVerified(recordPath, encoded)
-                            check(cloud.readBytes(recordPath).contentEquals(encoded)) { "发布记录校验失败" }
                             runBlocking { log(rule.name, "已发布", "版本 ${release.versionName} (${release.versionCode})", "success", runId = runId, scope = SyncScope.APPS) }
                             stats.softwareUpdated.incrementAndGet()
                             runBlocking {

@@ -54,6 +54,7 @@ class ArchiveEngineTest {
         var corruptRecord = false
         var responseLost = false
         var recordResponseLost = false
+        val reads = mutableListOf<String>()
         override fun exists(path: String) = objects.containsKey(path)
         override fun putFile(path: String, file: File) {
             contentUploads++
@@ -65,8 +66,29 @@ class ArchiveEngineTest {
             objects[path] = if (corruptRecord) "{}".toByteArray() else bytes
             if (recordResponseLost) throw java.io.IOException("response lost after commit")
         }
-        override fun open(path: String): InputStream = checkNotNull(objects[path]).inputStream()
+        override fun open(path: String): InputStream {
+            reads.add(path)
+            return checkNotNull(objects[path]).inputStream()
+        }
         override fun list(path: String) = emptyList<RemoteEntry>()
+    }
+
+    @Test fun copiedSnapshotIsHashedOnceAndCommittedRecordOnlyNeedsOneReadback() {
+        val cloud = FakeCloud().apply { recordResponseLost = true }
+        val data = "snapshot to hash".toByteArray()
+        val file = Files.createTempFile("copy-and-hash", ".bin").toFile()
+        try {
+            val computed = file.outputStream().use { output -> copyAndDigest(data.inputStream(), output) }
+            assertEquals(digest(data.inputStream()), computed)
+            assertArrayEquals(data, file.readBytes())
+            var deletionDigest: FileDigest? = null
+            val result = ArchiveEngine(cloud).archive(file, "backup.bin", "source", "backups", "device", "rule", true,
+                sourceStillMatches = { it == computed }, deleteSource = { deletionDigest = it; true }, snapshotDigest = computed)
+            assertTrue(result.deleted)
+            assertEquals(computed, deletionDigest)
+            assertEquals(1, cloud.reads.count { it == recordKeys(cloud).single() })
+            assertEquals(1, cloud.reads.count { it == result.objectPath })
+        } finally { file.delete() }
     }
 
     private fun snapshot(): File = Files.createTempFile("backup", ".bin").toFile().apply { writeText("a complete backup") }

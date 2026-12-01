@@ -22,8 +22,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.multisync.app.sync.SyncScope
 import dev.multisync.app.sync.SyncTransferState
 import dev.multisync.app.sync.taskStatusLabel
+import dev.multisync.app.sync.roundProgressLabel
+import dev.multisync.app.sync.currentFileTransfer
 import dev.multisync.core.TransferDirection
-import dev.multisync.core.TransferPhase
 import java.util.Locale
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.Icon
@@ -68,8 +69,7 @@ internal fun TransferCard(
     val colors = MiuixTheme.colorScheme
     val title = state.category.ifBlank { if (state.direction == TransferDirection.DOWNLOAD) "下载" else "上传" }
     val status = state.taskStatusLabel()
-    val progress = state.network?.takeIf { !state.cancelling && !state.queued && !state.finishingRestore &&
-        it.phase == TransferPhase.TRANSFERRING && status in setOf("正在上传", "正在下载", "正在校验") }
+    val progress = state.currentFileTransfer()
     val fraction = progress?.fraction
     val cardModifier = if (onClick != null) Modifier.clickable(onClickLabel = "查看传输记录", onClick = onClick) else Modifier
     UiCard(cardModifier, PaddingValues(14.dp)) {
@@ -77,26 +77,42 @@ internal fun TransferCard(
             AppText(title, Modifier.weight(1f), size = 14.sp, weight = FontWeight.SemiBold, maxLines = 1)
             AppText(status, size = 12.sp, color = colors.primary, maxLines = 1)
         }
-        val subject = listOf(state.ruleName, state.fileName).filter { it.isNotBlank() && it != title }.distinct().joinToString(" · ")
-        if (subject.isNotBlank() || state.fileCount > 1) {
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AppText(subject, Modifier.weight(1f), size = 12.sp, color = colors.onSurfaceVariantSummary, maxLines = 2)
-                if (state.fileCount > 1) AppText("文件 ${state.fileIndex}/${state.fileCount}", size = 11.sp, color = colors.onSurfaceVariantSummary)
+        state.roundProgressLabel()?.let { summary ->
+            Spacer(Modifier.height(8.dp))
+            AppText(summary, size = 12.sp, weight = FontWeight.Medium, maxLines = 2)
+            state.round?.fraction?.let {
+                Spacer(Modifier.height(4.dp))
+                TaskProgressBar(it, accent = false)
             }
+        }
+        val subject = state.ruleName.takeIf { it.isNotBlank() && it != title && it != state.fileName }
+        if (subject != null) {
+            Spacer(Modifier.height(6.dp))
+            AppText("正在处理：$subject", size = 12.sp, color = colors.onSurfaceVariantSummary, maxLines = 2)
+        }
+        if (state.fileName.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            val label = if (state.fileCount > 1) "文件 ${state.fileIndex}/${state.fileCount}" else "当前文件"
+            AppText("$label：${state.fileName}", size = 12.sp, color = colors.onSurfaceVariantSummary, maxLines = 2)
+        }
+        val storagePercent = state.network?.storagePercent?.takeIf { !state.cancelling && status == "等待服务器处理" }
+        if (storagePercent != null) {
+            Spacer(Modifier.height(6.dp))
+            AppText("网盘写入 ${storagePercent.coerceIn(0f, 100f).roundToInt()}%", size = 11.sp, color = colors.onSurfaceVariantSummary)
+        } else if (status == "等待服务器处理") {
+            Spacer(Modifier.height(6.dp))
+            AppText("网盘尚未确认写入完成", size = 11.sp, color = colors.onSurfaceVariantSummary)
         }
         if (progress != null && (progress.bytes > 0 || fraction != null)) {
             Spacer(Modifier.height(8.dp))
             if (fraction != null) {
-                Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceContainerHigh)) {
-                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
-                }
+                TaskProgressBar(fraction, accent = true)
                 Spacer(Modifier.height(5.dp))
             }
             val size = formatBytes(progress.bytes.toDouble(), locale)
             val total = progress.totalBytes?.let { " / ${formatBytes(it.toDouble(), locale)}" }.orEmpty()
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AppText(size + total, Modifier.weight(1f), size = 11.sp, maxLines = 1)
+                AppText((if (status == "正在校验") "回读 " else "传输 ") + size + total, Modifier.weight(1f), size = 11.sp, maxLines = 1)
                 if (fraction != null) AppText("${(fraction * 100).roundToInt()}%", size = 11.sp)
                 if (progress.bytesPerSecond > 0) AppText("${formatBytes(progress.bytesPerSecond, locale)}/s", size = 11.sp)
             }
@@ -110,6 +126,14 @@ internal fun TransferCard(
             ActionButton(if (state.cancelling) "正在取消…" else cancelLabel, cancel, Modifier.fillMaxWidth(),
                 primary = false, compact = true, enabled = !state.cancelling)
         }
+    }
+}
+
+@Composable
+private fun TaskProgressBar(fraction: Float, accent: Boolean) {
+    val colors = MiuixTheme.colorScheme
+    Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceContainerHigh)) {
+        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary.copy(alpha = if (accent) 1f else 0.65f)))
     }
 }
 
