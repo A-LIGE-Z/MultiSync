@@ -1418,7 +1418,8 @@ private fun DeployGuidePage() {
 
 @Composable
 private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
-    val state by model.privateData.collectAsStateWithLifecycle()
+    val observedState by model.privateData.collectAsStateWithLifecycle()
+    val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
@@ -1429,9 +1430,10 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
         val label = localApp?.label?.ifBlank { null } ?: rule.applicationName.ifBlank { rule.name }
         remoteChildPath(appUploadPath(rule.copy(applicationName = label), settings.softwareUploadPath), PRIVATE_DATA_DIR)
     }
-    LaunchedEffect(rule.id, rule.remotePath) {
+    LaunchedEffect(rule, settings.baseUrl, settings.username, settings.softwareUploadPath, settings.fileUploadPath,
+        settings.allowHttp, settings.sshEnabled, settings.hasSshTunnel) {
         model.loadInstalledApps(force = false)
-        model.loadPrivateDataBackups(rule, force = true)
+        model.loadPrivateDataBackups(rule)
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1462,10 +1464,15 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
         if (state.error.isNotBlank()) {
             item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
         }
-        if (state.loading) {
-            item { UiCard { AppText("正在读取远端私有目录备份…", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
+        val listNotice = when {
+            state.loading && state.backups.isNotEmpty() -> "正在刷新，先显示上次的备份列表"
+            state.loading -> "正在读取远端备份列表…"
+            state.stale && state.backups.isNotEmpty() -> "目前显示上次的列表，刷新成功后可恢复"
+            state.problems.isNotEmpty() && state.error.isBlank() -> "部分备份未能读取，当前仅显示已确认的文件"
+            else -> null
         }
-        if (state.loaded && state.backups.isEmpty() && !state.loading) {
+        listNotice?.let { notice -> item { UiCard { AppText(notice, size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } } }
+        if (state.loaded && state.backups.isEmpty() && !state.loading && state.error.isBlank()) {
             item { UiCard { AppText("远端暂无此软件的私有目录备份文件。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
         }
         if (state.backups.isNotEmpty()) {
@@ -1501,7 +1508,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                         },
                         Modifier.fillMaxWidth(),
                         compact = true,
-                        enabled = !state.busy && localApp != null,
+                        enabled = !state.busy && !state.stale && localApp != null,
                     )
                 }
             }

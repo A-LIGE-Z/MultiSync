@@ -10,11 +10,20 @@ import org.junit.Test
 class PrivateDataBackupTest {
     private class FakeCloud : CloudGateway {
         val objects = mutableMapOf<String, ByteArray>()
+        val etags = mutableMapOf<String, String>()
+        val lists = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val opens = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var onOpen: (String) -> Unit = {}
         override fun exists(path: String) = objects.containsKey(path)
         override fun putFile(path: String, file: File) { objects[path] = file.readBytes() }
         override fun putBytes(path: String, bytes: ByteArray) { objects[path] = bytes }
-        override fun open(path: String): InputStream = checkNotNull(objects[path]).inputStream()
+        override fun open(path: String): InputStream {
+            opens.add(path)
+            onOpen(path)
+            return checkNotNull(objects[path]).inputStream()
+        }
         override fun list(path: String): List<RemoteEntry> {
+            lists.add(path)
             val prefix = if (path == "/" || path.isEmpty()) "" else normalizeRemotePath(path) + "/"
             val names = linkedMapOf<String, RemoteEntry>()
             for ((key, value) in objects) {
@@ -22,7 +31,7 @@ class PrivateDataBackupTest {
                 val rest = key.removePrefix(prefix)
                 val slash = rest.indexOf('/')
                 if (slash < 0) {
-                    names[rest] = RemoteEntry(rest, false, value.size.toLong())
+                    names[rest] = RemoteEntry(rest, false, value.size.toLong(), etags[key])
                 } else {
                     val dir = rest.substring(0, slash)
                     names.putIfAbsent(dir, RemoteEntry(dir, true, 0))
@@ -140,4 +149,64 @@ class PrivateDataBackupTest {
         assertEquals(1, backups.size)
         assertEquals(privateDataArchivePath(phoneDir, name), backups.single().record.archivePath)
     }
+
+    @Test fun refreshReadsOnlyChangedRecordsAndDoesNotResurrectDeletedArchives() {
+        val cloud = FakeCloud()
+        val dir = "apps/demo"
+        val first = addRemoteBackup(cloud, dir, 10)
+        val second = addRemoteBackup(cloud, dir, 20)
+        val firstPath = privateDataRecordPath(dir, first.archiveName)
+        val secondPath = privateDataRecordPath(dir, second.archiveName)
+        val catalog = RemotePrivateDataCatalog(cloud, parallelism = 4)
+        val initial = catalog.readIncremental(listOf(dir, "old/demo"), "com.example.app")
+        assertEquals(listOf(second, first), initial.backups.map { it.record })
+        assertEquals(setOf(firstPath, secondPath), cloud.opens.toSet())
+        assertFalse(cloud.lists.contains("old/demo/private-data/records"))
+        cloud.opens.clear()
+
+        val changed = first.copy(deviceName = "new device name")
+        cloud.objects[firstPath] = SyncJson.encodeToString(changed).toByteArray()
+        cloud.etags[firstPath] = "\"new\""
+        cloud.objects.remove(second.archivePath)
+        val refreshed = catalog.readIncremental(listOf(dir), "com.example.app", initial.recordCache)
+        assertEquals(listOf(firstPath), cloud.opens)
+        assertEquals(listOf(changed), refreshed.backups.map { it.record })
+        assertEquals(setOf(firstPath), refreshed.recordCache.keys)
+
+        cloud.opens.clear()
+        cloud.etags[firstPath] = "W/\"new\""
+        val weak = catalog.readIncremental(listOf(dir), "com.example.app", refreshed.recordCache)
+        assertEquals(listOf(changed), weak.backups.map { it.record })
+        assertEquals(setOf(firstPath, secondPath), cloud.opens.toSet())
+        assertTrue(weak.recordCache.isEmpty())
+    }
+
+    @Test fun coldReadDownloadsMultipleRecordsConcurrently() {
+        val cloud = FakeCloud()
+        val dir = "apps/demo"
+        addRemoteBackup(cloud, dir, 10)
+        addRemoteBackup(cloud, dir, 20)
+        val bothStarted = java.util.concurrent.CountDownLatch(2)
+        cloud.onOpen = {
+            bothStarted.countDown()
+            check(bothStarted.await(3, java.util.concurrent.TimeUnit.SECONDS)) { "Reads did not overlap" }
+        }
+        val result = RemotePrivateDataCatalog(cloud, parallelism = 2).readIncremental(listOf(dir))
+        assertTrue(result.problems.toString(), result.problems.isEmpty())
+        assertEquals(2, result.backups.size)
+    }
+
+    private fun addRemoteBackup(cloud: FakeCloud, directory: String, time: Int): PrivateDataRecord {
+        val name = privateDataArchiveName("Demo", "2026-11-29 14-58-$time")
+        val archive = byteArrayOf(1)
+        val record = PrivateDataRecord(packageName = "com.example.app", archiveName = name,
+            archivePath = privateDataArchivePath(directory, name), sha256 = digest(archive.inputStream()).sha256,
+            size = archive.size.toLong(), sections = listOf("user"), createdAt = time.toLong())
+        val path = privateDataRecordPath(directory, name)
+        cloud.objects[record.archivePath] = archive
+        cloud.objects[path] = SyncJson.encodeToString(record).toByteArray()
+        cloud.etags[path] = "\"v$time\""
+        return record
+    }
+
 }

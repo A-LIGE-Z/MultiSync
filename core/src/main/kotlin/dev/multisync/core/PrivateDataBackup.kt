@@ -171,47 +171,71 @@ fun CloudGateway.downloadPrivateDataBackup(
     }
 }
 
-class RemotePrivateDataCatalog(private val cloud: CloudGateway) {
+data class CachedPrivateDataRecord(val etag: String, val record: PrivateDataRecord)
+
+data class PrivateDataCatalogResult(
+    val backups: List<RemotePrivateDataBackup>,
+    val problems: List<CatalogProblem>,
+    val recordCache: Map<String, CachedPrivateDataRecord>,
+)
+
+class RemotePrivateDataCatalog(private val cloud: CloudGateway, private val parallelism: Int = 1) {
     fun read(appRemoteDirectories: List<String>, packageName: String? = null): Pair<List<RemotePrivateDataBackup>, List<CatalogProblem>> {
-        val problems = mutableListOf<CatalogProblem>()
-        val results = mutableListOf<RemotePrivateDataBackup>()
+        val result = readIncremental(appRemoteDirectories, packageName)
+        return result.backups to result.problems
+    }
+
+    fun readIncremental(
+        appRemoteDirectories: List<String>, packageName: String? = null,
+        previousRecords: Map<String, CachedPrivateDataRecord> = emptyMap(),
+    ): PrivateDataCatalogResult {
+        val problems = java.util.Collections.synchronizedList(mutableListOf<CatalogProblem>())
+        val cache = java.util.concurrent.ConcurrentHashMap<String, CachedPrivateDataRecord>()
         val dirs = appRemoteDirectories.filter { it.isNotBlank() }.map(::normalizeRemoteDirectory).distinct()
-        for (dir in dirs) {
+        val listings = arrayOfNulls<List<RecordSource>>(dirs.size)
+
+        fun <T> readAt(path: String, block: () -> T): T? = try {
             checkCancellation()
+            block()
+        } catch (exception: Exception) {
+            checkCancellation()
+            problems.add(CatalogProblem(path, exception.message?.take(180) ?: "读取私有目录备份失败"))
+            null
+        }
+
+        forEachCatalogParallel(dirs, parallelism) { index, dir ->
             val dataDir = remoteChildPath(dir, PRIVATE_DATA_DIR)
-            val recordsDir = remoteChildPath(dir, PRIVATE_DATA_RECORDS_DIR)
-            val archiveNames = try {
-                cloud.list(dataDir).filter { !it.isDirectory && it.name.endsWith(".tar.gz", ignoreCase = true) }.map { it.name }.toSet()
-            } catch (exception: Exception) {
-                checkCancellation()
-                problems.add(CatalogProblem(dataDir, exception.message?.take(180) ?: "读取私有目录失败"))
-                continue
-            }
-            val recordEntries = try {
-                cloud.list(recordsDir).filter { !it.isDirectory && it.name.endsWith(".json", ignoreCase = true) }
-            } catch (exception: Exception) {
-                checkCancellation()
-                problems.add(CatalogProblem(recordsDir, exception.message?.take(180) ?: "读取私有目录记录失败"))
-                continue
-            }
-            for (entry in recordEntries) {
-                checkCancellation()
-                val recordPath = remoteChildPath(recordsDir, entry.name)
-                try {
-                    val record = SyncJson.decodeFromString<PrivateDataRecord>(cloud.readBytes(recordPath, 256 * 1024).toString(Charsets.UTF_8))
-                    if (packageName != null && record.packageName != packageName) continue
-                    val resolvedArchivePath = resolvePrivateDataArchivePath(dir, record) ?: continue
-                    if (record.archiveName !in archiveNames) continue
-                    val resolvedRecord = if (resolvedArchivePath == record.archivePath) record else record.copy(archivePath = resolvedArchivePath)
-                    results.add(RemotePrivateDataBackup(dir, resolvedRecord))
-                } catch (exception: Exception) {
-                    checkCancellation()
-                    problems.add(CatalogProblem(recordPath, exception.message?.take(180) ?: "解析记录失败"))
+            val archiveNames = readAt(dataDir) {
+                cloud.list(dataDir).asSequence().filter { !it.isDirectory && it.name.endsWith(".tar.gz", ignoreCase = true) }
+                    .map { it.name }.toSet()
+            }.orEmpty()
+            if (archiveNames.isNotEmpty()) {
+                val recordsDir = remoteChildPath(dir, PRIVATE_DATA_RECORDS_DIR)
+                listings[index] = readAt(recordsDir) {
+                    cloud.list(recordsDir).filter { !it.isDirectory && it.name.endsWith(".json", ignoreCase = true) }
+                        .map { RecordSource(dir, remoteChildPath(recordsDir, it.name), it.strongEtag(), archiveNames) }
                 }
             }
         }
-        val sorted = results.distinctBy { it.record.archivePath + "|" + it.record.sha256 }
+
+        val sources = listings.filterNotNull().flatten()
+        val results = arrayOfNulls<RemotePrivateDataBackup>(sources.size)
+        forEachCatalogParallel(sources, parallelism) { index, source ->
+            results[index] = readAt(source.path) {
+                val cached = previousRecords[source.path]?.takeIf { it.etag == source.etag }
+                val record = cached?.record ?: SyncJson.decodeFromString<PrivateDataRecord>(
+                    cloud.readBytes(source.path, 256 * 1024).toString(Charsets.UTF_8))
+                if (packageName != null && record.packageName != packageName) return@readAt null
+                val resolved = resolvePrivateDataArchivePath(source.directory, record) ?: return@readAt null
+                if (record.archiveName !in source.archiveNames) return@readAt null
+                if (source.etag != null) cache[source.path] = CachedPrivateDataRecord(source.etag, record)
+                RemotePrivateDataBackup(source.directory, if (resolved == record.archivePath) record else record.copy(archivePath = resolved))
+            }
+        }
+        val sorted = results.filterNotNull().distinctBy { it.record.archivePath to it.record.sha256 }
             .sortedByDescending { it.record.createdAt }
-        return sorted to problems
+        return PrivateDataCatalogResult(sorted, problems.toList(), cache.toMap())
     }
+
+    private data class RecordSource(val directory: String, val path: String, val etag: String?, val archiveNames: Set<String>)
 }

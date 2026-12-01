@@ -1,13 +1,8 @@
 package dev.multisync.core
 
 import java.io.InterruptedIOException
-import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -54,7 +49,7 @@ class RemoteVersionCatalog(
         val completed = AtomicInteger(0)
         // Keep empty/failed directories from leaving progress short of the total.
         fun completeDirectory() = synchronized(completed) { progress(completed.incrementAndGet(), directories.size) }
-        forEachParallel(directories) { index, directory ->
+        forEachCatalogParallel(directories, parallelism) { index, directory ->
             checkCancellation()
             val releasesPath = remoteChildPath(directory, "releases")
             val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
@@ -76,7 +71,7 @@ class RemoteVersionCatalog(
         check(tasks.size <= 20000) { "版本记录总数过多，请缩小读取范围" }
 
         val versionsByTask = arrayOfNulls<CatalogRelease>(tasks.size)
-        forEachParallel(tasks) { index, (directoryIndex, entry) ->
+        forEachCatalogParallel(tasks, parallelism) { index, (directoryIndex, entry) ->
             checkCancellation()
             val directory = directories[directoryIndex]
             versionsByTask[index] = readRecord(directory, entry, problems, filesByDir[directoryIndex], recordCache)
@@ -117,7 +112,7 @@ class RemoteVersionCatalog(
     ): CatalogRelease? {
         val recordPath = remoteChildPath(directory, "releases/${entry.name}")
         // Weak or absent validators are not enough to establish that the record bytes are unchanged.
-        val etag = entry.etag?.takeIf { it.length >= 2 && it.first() == '"' && it.last() == '"' }
+        val etag = entry.strongEtag()
         return attempt(recordPath, problems) {
             val cached = previousRecords[recordPath]?.takeIf { etag != null && it.etag == etag }
             val release = cached?.release ?: SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath, 64 * 1024).toString(Charsets.UTF_8))
@@ -137,24 +132,6 @@ class RemoteVersionCatalog(
             if (etag != null) recordCache[recordPath] = CachedReleaseRecord(etag, release)
             CatalogRelease(directory, resolvedRelease)
         }
-    }
-
-    private fun <T> forEachParallel(items: List<T>, block: (Int, T) -> Unit) {
-        if (items.isEmpty()) return
-        val threads = parallelism.coerceIn(1, items.size)
-        if (threads <= 1) { items.forEachIndexed(block); return }
-        val pool = Executors.newFixedThreadPool(threads)
-        val first = AtomicReference<Throwable?>()
-        try {
-            val futures = ArrayList<Future<*>>(items.size)
-            items.forEachIndexed { index, item ->
-                futures.add(pool.submit(Callable { try { block(index, item); Unit } catch (t: Throwable) { first.compareAndSet(null, t); throw t } }))
-            }
-            futures.forEach { future ->
-                try { future.get() } catch (exception: ExecutionException) { first.compareAndSet(null, exception.cause ?: exception) }
-            }
-            first.get()?.let { throw it }
-        } finally { pool.shutdownNow() }
     }
 
     private fun <T> attempt(path: String, problems: MutableList<CatalogProblem>, read: () -> T): T? {

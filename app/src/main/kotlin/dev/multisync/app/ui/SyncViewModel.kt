@@ -133,7 +133,12 @@ data class PrivateDataState(
     val error: String = "",
     val backups: List<RemotePrivateDataBackup> = emptyList(),
     val problems: List<CatalogProblem> = emptyList(),
+    val stale: Boolean = false,
 )
+
+private const val PRIVATE_DATA_FRESH_MILLIS = 45_000L
+private data class PrivateDataQuery(val connection: String, val rule: AppRule)
+private data class PrivateDataSnapshot(val result: PrivateDataCatalogResult, val checkedAt: Long)
 
 private fun sanitizeFileName(name: String): String =
     name.trim().map { if (it.isISOControl() || it in "/\\<>:\"|?*") '_' else it }.joinToString("")
@@ -278,6 +283,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutablePrivateData = MutableStateFlow(PrivateDataState())
     val privateData = mutablePrivateData.asStateFlow()
     private var privateDataJob: Job? = null
+    private var privateDataQuery: PrivateDataQuery? = null
+    private val privateDataSnapshots = LinkedHashMap<PrivateDataQuery, PrivateDataSnapshot>(16, 0.75f, true)
     @Volatile private var privateDataGeneration = 0L
     val logs = dao.observeLogs().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = dao.observeTransfers().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -423,6 +430,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         mutableArchived.value = ArchivedFilesState()
         privateDataGeneration++
         privateDataJob?.cancel()
+        privateDataQuery = null
+        privateDataSnapshots.clear()
         mutablePrivateData.value = PrivateDataState()
         if (versionsRequested) loadRemoteVersions(force = true, silent = true)
         if (settings.value.baseUrl.isNotBlank()) loadArchivedFiles(force = true, silent = true)
@@ -1174,54 +1183,66 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         notify("已按默认规则添加：$label")
     }
 
-    fun loadPrivateDataBackups(rule: AppRule, force: Boolean = true) {
-        if (!force && mutablePrivateData.value.packageName == rule.packageName &&
-            (privateDataJob?.isActive == true || (mutablePrivateData.value.loaded && mutablePrivateData.value.error.isBlank()))) return
+    fun loadPrivateDataBackups(rule: AppRule, force: Boolean = false) {
+        val connection = settings.value
+        val query = PrivateDataQuery(apkConnectionKey(connection), rule)
+        if (privateDataQuery == query && privateDataJob?.isActive == true) return
         privateDataJob?.cancel()
         val generation = ++privateDataGeneration
-        val connection = settings.value
-        val previousBackups = if (mutablePrivateData.value.packageName == rule.packageName) mutablePrivateData.value.backups else emptyList()
-        mutablePrivateData.value = PrivateDataState(packageName = rule.packageName, loading = true, loaded = previousBackups.isNotEmpty(), backups = previousBackups)
+        privateDataQuery = query
+        val snapshot = privateDataSnapshots[query]
+        val previous = mutablePrivateData.value
+        val busy = previous.packageName == rule.packageName && previous.busy
+        val fresh = !force && snapshot != null && snapshot.checkedAt != 0L &&
+            android.os.SystemClock.elapsedRealtime() - snapshot.checkedAt < PRIVATE_DATA_FRESH_MILLIS
+        mutablePrivateData.value = PrivateDataState(packageName = rule.packageName, loading = !fresh,
+            loaded = snapshot != null, busy = busy, backups = snapshot?.result?.backups.orEmpty(),
+            stale = snapshot != null && !fresh)
+        if (fresh) { privateDataJob = null; return }
+        if (snapshot != null) privateDataSnapshots[query] = snapshot.copy(checkedAt = 0L)
         privateDataJob = viewModelScope.launch {
             try {
                 require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接，再查看远端私有目录文件" }
-                val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
-                    .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
-                val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
-                val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
-                    .filter { p -> p.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(p, connection.softwareUploadPath)) }
-                val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
                 val result = withTimeoutOrNull(70_000) { runInterruptible(Dispatchers.IO) {
+                    val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
+                        .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                    val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
+                    val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
+                        .filter { p -> p.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(p, connection.softwareUploadPath)) }
+                    val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
                     val credentials = app.settings.connectionSnapshot()
-                    check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请刷新重试" }
+                    check(apkConnectionKey(credentials.settings) == query.connection) { "连接已变化，请刷新重试" }
                     check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问后重试" }
                     val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
                     try {
                         val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                             tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        RemotePrivateDataCatalog(cloud).read(dirs, rule.packageName)
+                        RemotePrivateDataCatalog(cloud, parallelism = 4)
+                            .readIncremental(dirs, rule.packageName, snapshot?.result?.recordCache.orEmpty())
                     } finally { tunnel?.close() }
                 } }
-                if (generation != privateDataGeneration) return@launch
+                if (generation != privateDataGeneration || apkConnectionKey(settings.value) != query.connection) return@launch
                 if (result == null) {
-                    mutablePrivateData.value = mutablePrivateData.value.copy(loading = false, error = "读取超时（网络较慢），请刷新重试")
+                    mutablePrivateData.update { it.copy(loading = false, error = "读取超时，请点击刷新重试") }
                     return@launch
                 }
-                mutablePrivateData.value = PrivateDataState(
-                    packageName = rule.packageName,
-                    loading = false,
-                    loaded = true,
-                    backups = result.first,
-                    problems = result.second,
-                )
+                if (result.backups.isEmpty() && result.problems.isNotEmpty()) {
+                    mutablePrivateData.update { it.copy(loading = false, problems = result.problems,
+                        error = "远端备份读取失败，请点击刷新重试") }
+                    return@launch
+                }
+                if (result.problems.isEmpty() && result.backups.size <= 512) {
+                    privateDataSnapshots[query] = PrivateDataSnapshot(result, android.os.SystemClock.elapsedRealtime())
+                    if (privateDataSnapshots.size > 12) privateDataSnapshots.remove(privateDataSnapshots.keys.first())
+                } else if (result.problems.isEmpty()) {
+                    privateDataSnapshots.remove(query)
+                }
+                mutablePrivateData.update { it.copy(loading = false, loaded = true, backups = result.backups,
+                    problems = result.problems, stale = false) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (exception: Exception) {
-                if (generation == privateDataGeneration) {
-                    mutablePrivateData.value = mutablePrivateData.value.copy(
-                        loading = false,
-                        error = exception.message?.take(250) ?: "读取私有目录文件失败",
-                    )
-                }
+                if (generation == privateDataGeneration) mutablePrivateData.update { it.copy(loading = false,
+                    error = exception.message?.take(250) ?: "读取私有目录文件失败") }
             }
         }
     }
@@ -1233,8 +1254,16 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val record = withContext(Dispatchers.IO) { app.coordinator.backupPrivateDataNow(rule) }
                 toast("已上传私有目录：${record.archiveName}")
-                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
-                loadPrivateDataBackups(rule, force = true)
+                // A backup written while a scan was already running must be picked up by a new scan.
+                privateDataSnapshots.replaceAll { key, value ->
+                    if (key.rule.packageName == rule.packageName) value.copy(checkedAt = 0L) else value
+                }
+                if (mutablePrivateData.value.packageName == rule.packageName) {
+                    mutablePrivateData.update { it.copy(busy = false) }
+                    val activeRule = privateDataQuery?.rule ?: rule
+                    privateDataQuery = null
+                    loadPrivateDataBackups(activeRule, force = true)
+                }
             } catch (cancelled: CancellationException) {
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
                 throw cancelled
@@ -1248,7 +1277,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup) {
-        if (mutablePrivateData.value.busy) return
+        val state = mutablePrivateData.value
+        if (state.busy) return
+        if (state.stale || state.packageName != rule.packageName || backup !in state.backups ||
+            privateDataQuery != PrivateDataQuery(apkConnectionKey(settings.value), rule)) {
+            toast("备份列表已变化，请刷新后再恢复")
+            return
+        }
         mutablePrivateData.value = mutablePrivateData.value.copy(busy = true, error = "")
         viewModelScope.launch {
             try {
