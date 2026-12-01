@@ -47,12 +47,14 @@ import dev.multisync.app.data.needsLocalNetwork
 import dev.multisync.app.sync.RootShell
 import dev.multisync.app.sync.SyncScheduler
 import dev.multisync.app.sync.SyncScope
+import dev.multisync.app.sync.visibleSyncTask
 import dev.multisync.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
@@ -336,12 +338,15 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableBackupApks = MutableStateFlow<List<BackupApk>>(emptyList())
     val backupApks = mutableBackupApks.asStateFlow()
     private var backupApkJob: Job? = null
-    private val mutableAppsSyncRunning = MutableStateFlow(false)
-    val appsSyncRunning = mutableAppsSyncRunning.asStateFlow()
-    private val mutableBackupsSyncRunning = MutableStateFlow(false)
-    val backupsSyncRunning = mutableBackupsSyncRunning.asStateFlow()
-    private val mutableSyncRunning = MutableStateFlow(false)
-    val syncRunning = mutableSyncRunning.asStateFlow()
+    private val appsQueued = MutableStateFlow(false)
+    private val backupsQueued = MutableStateFlow(false)
+    private val queuedCancelling = MutableStateFlow<Set<SyncScope>>(emptySet())
+    val appsTask = combine(appsTransfer, appsQueued, queuedCancelling) { transfer, waiting, cancelling ->
+        visibleSyncTask(SyncScope.APPS, transfer, waiting, SyncScope.APPS in cancelling)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, visibleSyncTask(SyncScope.APPS, appsTransfer.value, false, false))
+    val backupsTask = combine(backupsTransfer, backupsQueued, queuedCancelling) { transfer, waiting, cancelling ->
+        visibleSyncTask(SyncScope.BACKUPS, transfer, waiting, SyncScope.BACKUPS in cancelling)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, visibleSyncTask(SyncScope.BACKUPS, backupsTransfer.value, false, false))
     private var versionsJob: Job? = null
     private var versionRefreshPending = false
     private var lastVersionsCache: VersionsCache? = null
@@ -363,69 +368,40 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            var wasAppsActive = appsTransfer.value.active
-            appsTransfer.map { it.active }.distinctUntilChanged().collect { active ->
-                if (active) mutableAppsSyncRunning.value = true
-                if (wasAppsActive && !active) {
-                    mutableAppsSyncRunning.value = false
-                    if (versionsRequested) loadRemoteVersions(force = true, silent = true)
+            var wasActive = appsTransfer.value.active && !appsTransfer.value.manualDownload
+            appsTransfer.map { it.active && !it.manualDownload }.distinctUntilChanged().collect { active ->
+                if (wasActive && !active) {
+                    if (appsTransfer.value.cancelling) toast("已取消当前软件任务")
+                    else if (versionsRequested) loadRemoteVersions(force = true, silent = true)
                 }
-                mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
-                wasAppsActive = active
+                wasActive = active
             }
         }
         viewModelScope.launch {
-            var wasBackupsActive = backupsTransfer.value.active
+            var wasActive = backupsTransfer.value.active
             backupsTransfer.map { it.active }.distinctUntilChanged().collect { active ->
-                if (active) mutableBackupsSyncRunning.value = true
-                if (wasBackupsActive && !active) {
-                    mutableBackupsSyncRunning.value = false
-                    if (settings.value.baseUrl.isNotBlank()) loadArchivedFiles(force = true, silent = true)
+                if (wasActive && !active) {
+                    if (backupsTransfer.value.cancelling) toast("已取消当前文件备份任务")
+                    else if (settings.value.baseUrl.isNotBlank()) loadArchivedFiles(force = true, silent = true)
                 }
-                mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
-                wasBackupsActive = active
+                wasActive = active
             }
         }
-        viewModelScope.launch {
-            try {
-                WorkManager.getInstance(app).getWorkInfosForUniqueWorkFlow(SyncScheduler.MANUAL_APPS).collect { infos ->
-                    val queuedOrRunning = infos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING }
-                    if (queuedOrRunning) {
-                        mutableAppsSyncRunning.value = true
-                    } else if (!appsTransfer.value.active) {
-                        val wasRunning = mutableAppsSyncRunning.value
-                        mutableAppsSyncRunning.value = false
-                        if (wasRunning && versionsRequested) loadRemoteVersions(force = true, silent = true)
-                    }
-                    mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-            }
-        }
-        viewModelScope.launch {
-            try {
-                WorkManager.getInstance(app).getWorkInfosForUniqueWorkFlow(SyncScheduler.MANUAL_BACKUPS).collect { infos ->
-                    val queuedOrRunning = infos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING }
-                    if (queuedOrRunning) {
-                        mutableBackupsSyncRunning.value = true
-                    } else if (!backupsTransfer.value.active) {
-                        val wasRunning = mutableBackupsSyncRunning.value
-                        mutableBackupsSyncRunning.value = false
-                        if (wasRunning && settings.value.baseUrl.isNotBlank()) loadArchivedFiles(force = true, silent = true)
-                    }
-                    mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-            }
-        }
+        observeCheckQueue(SyncScheduler.MANUAL_APPS, appsQueued)
+        observeCheckQueue(SyncScheduler.MANUAL_BACKUPS, backupsQueued)
         // Keep backup-folder APK list in sync with rule changes (avoid stale entries from old folders).
         viewModelScope.launch { dao.observeRules().collect { runCatching { scanBackupApks(force = true) } } }
         // The software page loads its version cache as part of the on-demand scan.
         if (settings.value.baseUrl.isNotBlank()) showCachedArchivedFiles()
+    }
+
+    private fun observeCheckQueue(name: String, pending: MutableStateFlow<Boolean>) = viewModelScope.launch {
+        try {
+            WorkManager.getInstance(app).getWorkInfosForUniqueWorkFlow(name).collect { infos ->
+                pending.value = infos.any { !it.state.isFinished }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { pending.value = false }
     }
 
     private fun sameMountPrefix(path: String, referenceRoot: String): Boolean {
@@ -1259,7 +1235,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 toast("已上传私有目录：${record.archiveName}")
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
                 loadPrivateDataBackups(rule, force = true)
-            } catch (cancelled: CancellationException) { throw cancelled }
+            } catch (cancelled: CancellationException) {
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
+                throw cancelled
+            }
             catch (exception: Exception) {
                 val msg = exception.message?.take(250) ?: "备份私有目录失败"
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false, error = msg)
@@ -1276,7 +1255,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 val restored = withContext(Dispatchers.IO) { app.coordinator.downloadAndRestorePrivateData(rule, backup) }
                 toast("已恢复 ${rule.name} 私有目录（${restored.sections.joinToString("/")}），可重新打开应用")
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
-            } catch (cancelled: CancellationException) { throw cancelled }
+            } catch (cancelled: CancellationException) {
+                mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
+                throw cancelled
+            }
             catch (exception: Exception) {
                 val msg = exception.message?.take(250) ?: "恢复私有目录失败"
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false, error = msg)
@@ -1704,61 +1686,41 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cancelSync() {
-        SyncScheduler.cancelNow(app, SyncScope.ALL)
-        mutableAppsSyncRunning.value = false
-        mutableBackupsSyncRunning.value = false
-        mutableSyncRunning.value = false
-        notify("已取消当前任务")
+    fun cancelAppsSync() = cancelScope(SyncScope.APPS, appsTransfer.value, appsQueued)
+    fun cancelBackupsSync() = cancelScope(SyncScope.BACKUPS, backupsTransfer.value, backupsQueued)
+
+    private fun cancelScope(scope: SyncScope, current: SyncTransferState, queued: MutableStateFlow<Boolean>) {
+        if (current.active && !current.manualDownload) {
+            if (current.canCancel) app.coordinator.cancelCurrent(scope)
+            return
+        }
+        if (!queued.value || scope in queuedCancelling.value) return
+        queuedCancelling.update { it + scope }
+        viewModelScope.launch {
+            try {
+                val operation = SyncScheduler.cancelQueued(app, scope)
+                runInterruptible(Dispatchers.IO) { operation.result.get() }
+                queued.value = false
+                toast("已取消排队任务")
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { toast("取消失败，请重试") }
+            finally { queuedCancelling.update { it - scope } }
+        }
     }
 
-    fun cancelAppsSync() {
-        SyncScheduler.cancelNow(app, SyncScope.APPS)
-        mutableAppsSyncRunning.value = false
-        mutableSyncRunning.value = mutableBackupsSyncRunning.value
-        notify("已取消软件检查任务")
-    }
-
-    fun cancelBackupsSync() {
-        SyncScheduler.cancelNow(app, SyncScope.BACKUPS)
-        mutableBackupsSyncRunning.value = false
-        mutableSyncRunning.value = mutableAppsSyncRunning.value
-        notify("已取消文件备份检查任务")
-    }
-
-    fun syncNow() = scheduleSync(SyncScope.ALL)
-    fun syncNowSoftware() = scheduleSync(SyncScope.APPS)
-    fun syncNowBackups() = scheduleSync(SyncScope.BACKUPS)
-    private fun scheduleSync(scope: SyncScope) {
+    fun syncNow() { syncNowSoftware(); syncNowBackups() }
+    fun syncNowSoftware() = scheduleSync(SyncScope.APPS, appsTransfer.value, appsQueued)
+    fun syncNowBackups() = scheduleSync(SyncScope.BACKUPS, backupsTransfer.value, backupsQueued)
+    private fun scheduleSync(scope: SyncScope, current: SyncTransferState, queued: MutableStateFlow<Boolean>) {
         if (settings.value.baseUrl.isBlank()) {
-            notify("请先在设置页保存连接")
             toast("请先在设置页保存连接")
             return
         }
-        if (scope == SyncScope.APPS && appsTransfer.value.active) {
-            toast("软件检查正在进行中")
-            return
-        }
-        if (scope == SyncScope.BACKUPS && backupsTransfer.value.active) {
-            toast("文件备份检查正在进行中")
-            return
-        }
-        SyncScheduler.now(app, settings.value, scope)
-        when (scope) {
-            SyncScope.APPS -> mutableAppsSyncRunning.value = true
-            SyncScope.BACKUPS -> mutableBackupsSyncRunning.value = true
-            SyncScope.ALL -> {
-                mutableAppsSyncRunning.value = true
-                mutableBackupsSyncRunning.value = true
-            }
-        }
-        mutableSyncRunning.value = mutableAppsSyncRunning.value || mutableBackupsSyncRunning.value
-        val text = when (scope) {
-            SyncScope.APPS -> "软件检查已加入队列，正在启动"
-            SyncScope.BACKUPS -> "文件备份检查已加入队列，正在启动"
-            SyncScope.ALL -> "检查任务已加入队列，正在启动"
-        }
-        notify(text)
-        toast(text)
+        if (current.active && !current.manualDownload || queued.value || scope in queuedCancelling.value) return
+        // The progress card is the single source of feedback for queued and active checks.
+        try {
+            SyncScheduler.now(app, settings.value, scope)
+            queued.value = true
+        } catch (_: Exception) { toast("未能启动任务，请重试") }
     }
 }

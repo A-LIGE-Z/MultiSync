@@ -78,8 +78,11 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
         }
         val notificationId = if (scope == SyncScope.BACKUPS) 1003 else 1001
         val notification = builder.setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
-            .setContentText(state?.takeIf { it.active }?.let { listOf(it.stage, it.fileName).filter(String::isNotBlank).joinToString(" · ") } ?: defaultText)
-            .setProgress(100, state?.network?.fraction?.let { (it * 100).toInt() } ?: 0, state?.network?.fraction == null)
+            .setContentText(state?.takeIf { it.active }?.let { task ->
+                listOf(task.taskStatusLabel(), task.fileName.ifBlank { task.ruleName }).filter(String::isNotBlank).joinToString(" · ")
+            } ?: defaultText)
+            .setProgress(100, state?.takeUnless { it.cancelling }?.network?.fraction?.let { (it * 100).toInt() } ?: 0,
+                state?.cancelling != true && state?.network?.fraction == null)
             .setContentIntent(PendingIntent.getActivity(applicationContext, notificationId, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
             .setOnlyAlertOnce(true).setOngoing(true).build()
         return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -129,6 +132,9 @@ object SyncScheduler {
             manager.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE, request)
         }
     }
+
+    internal fun cancelQueued(context: Context, scope: SyncScope): Operation =
+        WorkManager.getInstance(context).cancelUniqueWork(manualWorkName(scope))
 
     fun cancelNow(context: Context, scope: SyncScope = SyncScope.ALL) {
         val manager = WorkManager.getInstance(context)

@@ -42,12 +42,14 @@ private val sharedDavClient: OkHttpClient = OkHttpClient.Builder()
 
 class WebDavClient(
     baseUrl: String, username: String, password: String, allowHttp: Boolean = false,
-    private val client: OkHttpClient = sharedDavClient,
+    client: OkHttpClient = sharedDavClient,
     private val onTransfer: (TransferProgress) -> Unit = {},
     preferOpenListUpload: Boolean = false,
     onUploadEvent: (String, String) -> Unit = { _, _ -> },
     private val secureTunnel: Boolean = false,
+    callListener: okhttp3.EventListener? = null,
 ) : CloudGateway {
+    private val trackedClient = if (callListener == null) client else client.newBuilder().eventListener(callListener).build()
     private val base: HttpUrl = checkNotNull(normalizeWebDavUrl(baseUrl).toHttpUrlOrNull()) {
         "WebDAV 地址格式不正确"
     }.also {
@@ -70,7 +72,7 @@ class WebDavClient(
     // plain HTTP (loopback tunnel) has no h2, so stay on 1.1.
     private val protocols = if (base.isHttps) listOf(Protocol.HTTP_2, Protocol.HTTP_1_1) else listOf(Protocol.HTTP_1_1)
     private val connectTimeoutSec = when (linkKind) { LinkKind.LOOPBACK -> 5L; LinkKind.LAN -> 10L; LinkKind.PUBLIC -> 20L }
-    private val transport = client.newBuilder().protocols(protocols).connectTimeout(connectTimeoutSec, TimeUnit.SECONDS).apply {
+    private val transport = trackedClient.newBuilder().protocols(protocols).connectTimeout(connectTimeoutSec, TimeUnit.SECONDS).apply {
         if (secureTunnel) {
             followSslRedirects(true)
             addNetworkInterceptor { chain ->
@@ -87,7 +89,7 @@ class WebDavClient(
     private val readTransport = transport.newBuilder()
         .callTimeout(when (linkKind) { LinkKind.LOOPBACK -> 20L; LinkKind.LAN -> 30L; LinkKind.PUBLIC -> 50L }, TimeUnit.SECONDS).build()
     private val authorization = Credentials.basic(username, password, Charsets.UTF_8)
-    private val openList = if (preferOpenListUpload) OpenListUploader(base, username, password, client, onTransfer, onEvent = onUploadEvent) else null
+    private val openList = if (preferOpenListUpload) OpenListUploader(base, username, password, trackedClient, onTransfer, onEvent = onUploadEvent) else null
 
     internal fun url(path: String): HttpUrl {
         if (path.isEmpty() || path == "/") return base
@@ -121,6 +123,7 @@ class WebDavClient(
             val response = try {
                 callClient.newCall(request).execute()
             } catch (io: java.io.IOException) {
+                checkCancellation()
                 // Transient connection/TLS failures on high-latency or Cloudflare links: retry a couple of times.
                 if (retryableMethod && attempts < 2) {
                     attempts++

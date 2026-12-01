@@ -19,7 +19,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.lazy.LazyColumn
@@ -95,8 +94,6 @@ fun SyncApp(model: SyncViewModel) {
     val logs by model.logs.collectAsStateWithLifecycle()
     val status by model.status.collectAsStateWithLifecycle()
     val message by model.message.collectAsStateWithLifecycle()
-    val transferState by model.transfer.collectAsStateWithLifecycle()
-    val syncRunning by model.syncRunning.collectAsStateWithLifecycle()
     val root by model.rootStatus.collectAsStateWithLifecycle()
     val apps = remember(entities) { entities.filter { it.kind == "app" }.mapNotNull { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() } }
     val backups = remember(entities) { entities.filter { it.kind == "backup" }.mapNotNull { runCatching { SyncJson.decodeFromString<BackupRule>(it.payload) }.getOrNull() } }
@@ -255,11 +252,8 @@ fun SyncApp(model: SyncViewModel) {
                                 }
                             }
                             if (detail.isEmpty() && (tab == 0 || tab == 1)) {
-                                Box(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 86.dp).size(54.dp)
-                                    .clip(CircleShape).background(MiuixTheme.colorScheme.secondaryContainer)
-                                    .clickable { if (tab == 0) model.syncNowSoftware() else model.syncNowBackups() }, contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Outlined.PlayArrow, if (tab == 0) "立即检查软件" else "立即检查文件备份", Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
-                                }
+                                ScopeTaskButton(model, if (tab == 0) SyncScope.APPS else SyncScope.BACKUPS,
+                                    Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 86.dp))
                                 Box(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 20.dp).size(54.dp)
                                     .clip(CircleShape).background(MiuixTheme.colorScheme.primary)
                                     .clickable { if (tab == 0) detail = "picker" else newBackup() }, contentAlignment = Alignment.Center) {
@@ -419,8 +413,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
     val backupApks by model.backupApks.collectAsStateWithLifecycle()
     val archivedState by model.archivedFiles.collectAsStateWithLifecycle()
     val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
-    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
-    val appsSyncRunning by model.appsSyncRunning.collectAsStateWithLifecycle()
+    val appsTask by model.appsTask.collectAsStateWithLifecycle()
     val logs by model.logs.collectAsStateWithLifecycle()
     val latestSoftwareTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "软件检查" } }
     var softwareTab by rememberSaveable { mutableIntStateOf(0) }
@@ -488,18 +481,11 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 ActionButton("备份软件", { softwareTab = 2; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 2, compact = true)
             }
         }
-        if (appsTransfer.active && appsTransfer.direction == TransferDirection.UPLOAD && !appsTransfer.manualDownload) {
-            item { TransferCard(appsTransfer, cancel = model::cancelAppsSync, cancelLabel = "取消检查", onClick = { openRecords("upload") }) }
-        } else if (appsSyncRunning) {
-            item {
-                TransferCard(
-                    SyncTransferState(active = true, ruleName = "软件检查", stage = "等待开始", scope = SyncScope.APPS, direction = TransferDirection.UPLOAD, category = "软件检查"),
-                    cancel = model::cancelAppsSync,
-                    cancelLabel = "取消检查",
-                    onClick = { openRecords("upload") },
-                )
-            }
-        } else if (latestSoftwareTask != null && softwareTab == 0) {
+        appsTask?.let { task -> item(key = "active-software-task") {
+            TransferCard(task, cancel = task.cancellationAction(model::cancelAppsSync),
+                onClick = { openRecords(if (task.direction == TransferDirection.DOWNLOAD) "download" else "upload") })
+        } }
+        if (appsTask == null && latestSoftwareTask != null && softwareTab == 0) {
             item {
                 Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestSoftwareTask.runId) },
                     insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
@@ -1048,10 +1034,8 @@ private fun BackupPage(rules: List<BackupRule>, add: () -> Unit, edit: (BackupRu
 @Composable
 private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab: (String) -> Unit) {
     val transfers by model.transfers.collectAsStateWithLifecycle()
-    val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
-    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
-    val appsSyncRunning by model.appsSyncRunning.collectAsStateWithLifecycle()
-    val backupsSyncRunning by model.backupsSyncRunning.collectAsStateWithLifecycle()
+    val appsTask by model.appsTask.collectAsStateWithLifecycle()
+    val backupsTask by model.backupsTask.collectAsStateWithLifecycle()
     val apkDownloads by model.apkDownloads.collectAsStateWithLifecycle()
     val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
     val appUpdateTransfer by model.appUpdateTransfer.collectAsStateWithLifecycle()
@@ -1065,29 +1049,12 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
     // Unified active downloads across ALL 4 sources (APK worker, archived files, private data restore, client update).
     val activeApkDownloads = remember(apkDownloads) { apkDownloads.values.filter { it.active } }
     val activeFileDownloads = remember(fileDownloads) { fileDownloads.entries.filter { it.value.active } }
-    val activeCoordinatorDownload = appsTransfer.takeIf { it.active && it.direction == TransferDirection.DOWNLOAD && !it.manualDownload }
+    val activeCoordinatorDownload = appsTask?.takeIf { it.direction == TransferDirection.DOWNLOAD }
     val activeUpdateDownload = appUpdateTransfer.takeIf { it.active }
     val activeDownloadCount = activeApkDownloads.size + activeFileDownloads.size +
         (if (activeCoordinatorDownload != null) 1 else 0) + (if (activeUpdateDownload != null) 1 else 0)
 
-    // Unified active uploads across software check/upload, private data backup, and file backups (including queued states).
-    val activeAppsUpload = when {
-        appsTransfer.active && appsTransfer.direction == TransferDirection.UPLOAD && !appsTransfer.manualDownload -> appsTransfer
-        appsSyncRunning && !appsTransfer.active -> SyncTransferState(
-            active = true, ruleName = "软件检查", stage = "等待开始",
-            scope = SyncScope.APPS, direction = TransferDirection.UPLOAD, category = "软件检查",
-        )
-        else -> null
-    }
-    val activeBackupsUpload = when {
-        backupsTransfer.active && backupsTransfer.direction == TransferDirection.UPLOAD -> backupsTransfer
-        backupsSyncRunning && !backupsTransfer.active -> SyncTransferState(
-            active = true, ruleName = "文件备份", stage = "等待开始",
-            scope = SyncScope.BACKUPS, direction = TransferDirection.UPLOAD, category = "文件备份",
-        )
-        else -> null
-    }
-    val activeUploads = listOfNotNull(activeAppsUpload, activeBackupsUpload)
+    val activeUploads = listOfNotNull(appsTask?.takeIf { it.direction == TransferDirection.UPLOAD }, backupsTask)
     val activeUploadCount = activeUploads.size
 
     val recordMsg by model.recordsMessage.collectAsStateWithLifecycle()
@@ -1135,7 +1102,7 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             }
             if (activeCoordinatorDownload != null) {
                 item(key = "active-coord-download") {
-                    TransferCard(activeCoordinatorDownload)
+                    TransferCard(activeCoordinatorDownload, cancel = activeCoordinatorDownload.cancellationAction(model::cancelAppsSync))
                 }
             }
             items(activeApkDownloads, key = { "apk-dl:${it.packageName}" }) { d ->
@@ -1172,15 +1139,8 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             item { SectionLabel("进行中的上传（$activeUploadCount）") }
             items(activeUploads, key = { "upload:${it.scope.name}" }) { task ->
                 val isBackup = task.scope == SyncScope.BACKUPS
-                val cancelText = when (task.category) {
-                    "软件检查", "文件备份" -> "取消检查"
-                    else -> "取消任务"
-                }
-                TransferCard(
-                    task,
-                    cancel = if (isBackup) model::cancelBackupsSync else model::cancelAppsSync,
-                    cancelLabel = cancelText,
-                )
+                TransferCard(task, cancel = task.cancellationAction(
+                    if (isBackup) model::cancelBackupsSync else model::cancelAppsSync))
             }
         }
         item {
@@ -1495,8 +1455,9 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                 )
             }
         }
-        if (appsTransfer.active && !appsTransfer.manualDownload) {
-            item { TransferCard(appsTransfer) }
+        if (state.busy && appsTransfer.active && appsTransfer.ruleName == rule.name &&
+            appsTransfer.category in setOf("应用数据备份", "应用数据恢复")) {
+            item { TransferCard(appsTransfer, cancel = appsTransfer.cancellationAction(model::cancelAppsSync)) }
         }
         if (state.error.isNotBlank()) {
             item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
@@ -1723,8 +1684,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     val state by model.archivedFiles.collectAsStateWithLifecycle()
     val fileDownloads by model.fileDownloads.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
-    val backupsTransfer by model.backupsTransfer.collectAsStateWithLifecycle()
-    val backupsSyncRunning by model.backupsSyncRunning.collectAsStateWithLifecycle()
+    val backupsTask by model.backupsTask.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
     val backupApks by model.backupApks.collectAsStateWithLifecycle()
     val logs by model.logs.collectAsStateWithLifecycle()
@@ -1802,17 +1762,10 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     }
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (backupsTransfer.active) {
-            item { TransferCard(backupsTransfer, cancel = model::cancelBackupsSync, cancelLabel = "取消检查") }
-        } else if (backupsSyncRunning) {
-            item {
-                TransferCard(
-                    SyncTransferState(active = true, ruleName = "文件备份", stage = "等待开始", scope = SyncScope.BACKUPS, direction = TransferDirection.UPLOAD, category = "文件备份"),
-                    cancel = model::cancelBackupsSync,
-                    cancelLabel = "取消检查",
-                )
-            }
-        } else if (latestBackupTask != null) {
+        backupsTask?.let { task -> item(key = "active-backup-task") {
+            TransferCard(task, cancel = task.cancellationAction(model::cancelBackupsSync))
+        } }
+        if (backupsTask == null && latestBackupTask != null) {
             item {
                 Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestBackupTask.runId) },
                     insideMargin = PaddingValues(12.dp), cornerRadius = 16.dp) {
