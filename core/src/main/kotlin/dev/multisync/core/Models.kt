@@ -45,6 +45,7 @@ data class AppRule(
     val applicationName: String = "",
     val legacyRemotePaths: List<String> = emptyList(),
     val backupPrivateData: Boolean? = null,
+    val privateDataIntervalMinutes: Long = 0,
 )
 
 fun AppRule.effectiveBackupPrivateData(defaultRule: AppRule?): Boolean =

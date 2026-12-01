@@ -817,6 +817,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun notify(message: String) { mutableMessage.value = message }
+    fun rootAvailable(): Boolean = runCatching { RootShell.check() }.getOrDefault(false)
+
     fun toast(message: String) {
         runCatching { android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show() }
     }

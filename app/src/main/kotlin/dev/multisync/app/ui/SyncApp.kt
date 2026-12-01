@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
@@ -78,6 +79,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.UUID
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.encodeToString
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -1972,6 +1975,18 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
         { path -> softwarePath = path; choosingDefaultDir = false }, { choosingDefaultDir = false })
 }
 
+private fun privateIntervalDisplay(minutes: Long): Pair<String, String> = when {
+    minutes <= 0 -> "" to "分"
+    minutes % 1440L == 0L -> (minutes / 1440L).toString() to "天"
+    minutes % 60L == 0L -> (minutes / 60L).toString() to "时"
+    else -> minutes.toString() to "分"
+}
+
+private fun privateIntervalMinutes(text: String, unit: String): Long {
+    val value = text.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    return value * when (unit) { "天" -> 1440L; "时" -> 60L; else -> 1L }
+}
+
 @Composable
 private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit, openPrivateData: (AppRule) -> Unit = {}) {
     val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
@@ -1987,6 +2002,10 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
     var privateData by rememberSaveable(initial.id, defaultPrivateData) { mutableStateOf(initial.effectiveBackupPrivateData(defaultAppRule)) }
     var privateDataTouched by rememberSaveable(initial.id) { mutableStateOf(initial.backupPrivateData != null) }
+    val initialInterval = privateIntervalDisplay(initial.privateDataIntervalMinutes)
+    var intervalText by rememberSaveable(initial.id) { mutableStateOf(initialInterval.first) }
+    var intervalUnit by rememberSaveable(initial.id) { mutableStateOf(initialInterval.second) }
+    var rootOk by remember(initial.id) { mutableStateOf<Boolean?>(null) }
     var advanced by rememberSaveable { mutableStateOf(false) }
     var choosingRemote by rememberSaveable { mutableStateOf(false) }
     val apps by model.installedApps.collectAsStateWithLifecycle()
@@ -2002,10 +2021,11 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     }
     val label = apps.firstOrNull { it.packageName == initial.packageName }?.label ?: initial.applicationName.ifBlank { initial.name }
     val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
+    LaunchedEffect(initial.id) { rootOk = withContext(Dispatchers.IO) { model.rootAvailable() } }
     val privateDataValue: Boolean? = if (privateDataTouched || privateData != defaultPrivateData) privateData else null
     EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish && !split,
         subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
-        backupPrivateData = privateDataValue), close) }) {
+        backupPrivateData = privateDataValue, privateDataIntervalMinutes = privateIntervalMinutes(intervalText, intervalUnit)), close) }) {
         UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
         UiCard {
             ToggleRow("跟随配置上传目录", followPath, { if (!it) remote = destination; followPath = it })
@@ -2030,8 +2050,32 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             GroupDivider()
             ToggleRow("自动安装更新", install, { install = it }, "需要 Root 授权", subscribe)
             GroupDivider()
-            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it; privateDataTouched = true },
-                "打包全部私有目录为 .tar.gz 上传到远端；开启后在软件卡片右上角可查看与恢复")
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { on ->
+                if (!on) { privateData = false; privateDataTouched = true } else {
+                    val available = rootOk ?: model.rootAvailable().also { rootOk = it }
+                    if (available) { privateData = true; privateDataTouched = true }
+                    else { model.toast("该功能需要 Root 权限") }
+                }
+            }, "打包全部私有目录为 .tar.gz 上传到远端；开启后在软件卡片右上角可查看与恢复")
+            if (privateData) {
+                GroupDivider()
+                val intervalEditable = rootOk == true
+                Column(Modifier.padding(16.dp).alpha(if (intervalEditable) 1f else 0.45f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppText("备份间隔", size = 12.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.weight(1f)) {
+                            EditField("每", intervalText, { if (intervalEditable) intervalText = it.filter(Char::isDigit).take(6) },
+                                "留空或 0 表示每次检查都备份")
+                        }
+                        listOf("天", "时", "分").forEach { unit ->
+                            ActionButton(unit, { if (intervalEditable) intervalUnit = unit }, compact = true,
+                                primary = intervalUnit == unit, enabled = intervalEditable)
+                        }
+                    }
+                    AppText(if (intervalEditable) "只有距上次成功备份超过该间隔，才会随检查一并备份私有目录；手动「立即备份」不受限制。"
+                        else "需要 Root 权限后才能设置备份间隔。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+                }
+            }
         }
         if (split) AppText("分包应用可订阅兼容的通用安装包。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         UiCard(padding = PaddingValues(0.dp)) {

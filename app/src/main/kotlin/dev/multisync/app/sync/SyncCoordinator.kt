@@ -791,7 +791,14 @@ class SyncCoordinator(private val application: SyncApplication) {
         runId: Long,
         force: Boolean = false,
     ): PrivateDataRecord? {
-        validatePackageName(rule.packageName)
+        val interval = rule.privateDataIntervalMinutes
+        if (!force && interval > 0) {
+            val last = application.settings.privateDataLastBackup(rule.packageName)
+            if (last > 0 && System.currentTimeMillis() - last < interval * 60_000L) {
+                log(rule.name, "跳过私有目录备份", "未到设定的备份间隔，仅检查安装包", runId = runId, scope = SyncScope.APPS)
+                return null
+            }
+        }
         val root = normalizeRemotePath(rule.remotePath)
         val installed = packageInfo(rule.packageName)
         val label = rule.applicationName.ifBlank { rule.name }
@@ -849,6 +856,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                     application.settings.savePrivateDataFingerprint(rule.packageName, fp)
                 }
             }
+            application.settings.savePrivateDataLastBackup(rule.packageName, System.currentTimeMillis())
             stats.privateDataBackedUp.incrementAndGet()
             dao.addTransfer(TransferRecord(direction = "upload", name = packed.archiveName, packageName = rule.packageName,
                 versionName = record.versionName, size = record.size, status = "success", detail = archivePath))

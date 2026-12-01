@@ -119,6 +119,12 @@ class SettingsStore(context: Context) {
     fun privateDataFingerprint(packageName: String): String? =
         preferences.getString("private_data_fp_$packageName", null)?.takeIf { it.isNotBlank() }
 
+    fun privateDataLastBackup(packageName: String): Long = preferences.getLong("private_data_last_$packageName", 0L)
+
+    @Synchronized fun savePrivateDataLastBackup(packageName: String, timeMillis: Long) {
+        preferences.edit().putLong("private_data_last_$packageName", timeMillis).apply()
+    }
+
     @Synchronized fun savePrivateDataFingerprint(packageName: String, fingerprint: String) {
         if (fingerprint.isBlank()) return
         preferences.edit().putString("private_data_fp_$packageName", fingerprint).apply()
