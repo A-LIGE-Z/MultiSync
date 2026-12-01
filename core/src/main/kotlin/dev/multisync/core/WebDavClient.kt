@@ -327,7 +327,7 @@ class WebDavClient(
     fun listDirectories(path: String): List<RemoteEntry> = readListing(path, missingIsEmpty = false).filter { it.isDirectory }
 
     private fun readListing(path: String, missingIsEmpty: Boolean): List<RemoteEntry> {
-        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"""
+        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>"""
         val bytes = execute(readTransport, request(path).header("Depth", "1")
             .method("PROPFIND", body.toRequestBody("application/xml; charset=utf-8".toMediaType())).build()).use {
             if (it.code == 404 && missingIsEmpty) return emptyList()
@@ -368,15 +368,20 @@ class WebDavClient(
                 val name = URLDecoder.decode(child.replace("+", "%2B"), "UTF-8")
                 if (name == "." || name == ".." || name.contains('/') || name.contains('\\')) continue
                 val propstats = element.getElementsByTagNameNS("DAV:", "propstat")
+                var found = false
+                var directoryFlag = false
+                var size = 0L
+                var etag: String? = null
                 for (p in 0 until propstats.length) {
                     val propstat = propstats.item(p) as? Element ?: continue
                     val status = propstat.getElementsByTagNameNS("DAV:", "status").item(0)?.textContent ?: ""
                     if (!status.contains(" 200 ")) continue
-                    val directoryFlag = propstat.getElementsByTagNameNS("DAV:", "collection").length > 0
-                    val size = propstat.getElementsByTagNameNS("DAV:", "getcontentlength").item(0)?.textContent?.toLongOrNull() ?: 0
-                    add(RemoteEntry(name, directoryFlag, size))
-                    break
+                    found = true
+                    directoryFlag = directoryFlag || propstat.getElementsByTagNameNS("DAV:", "collection").length > 0
+                    propstat.getElementsByTagNameNS("DAV:", "getcontentlength").item(0)?.textContent?.trim()?.toLongOrNull()?.let { size = it }
+                    propstat.getElementsByTagNameNS("DAV:", "getetag").item(0)?.textContent?.trim()?.takeIf { it.isNotEmpty() }?.let { etag = it }
                 }
+                if (found) add(RemoteEntry(name, directoryFlag, size, etag))
             }
         }.distinctBy { it.name }
     }

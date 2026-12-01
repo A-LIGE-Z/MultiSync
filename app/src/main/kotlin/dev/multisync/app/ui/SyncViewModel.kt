@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
@@ -167,7 +168,12 @@ internal fun apkDownloadState(info: WorkInfo): ApkDownloadState {
 }
 
 @Serializable
-private data class VersionsCache(val key: String, val savedAt: Long, val versions: List<CatalogRelease>)
+private data class VersionsCache(
+    val key: String,
+    val savedAt: Long,
+    val versions: List<CatalogRelease>,
+    val records: Map<String, CachedReleaseRecord> = emptyMap(),
+)
 
 @Serializable
 private data class CachedArchived(val directory: String, val record: ArchiveRecord)
@@ -283,8 +289,17 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     // multiplied requests (and latency / rate limiting) for no added version data.
     private fun versionSources() = listOf(settings.value.softwareUploadPath).distinct()
     private fun versionsCacheFile() = File(app.filesDir, "remote_versions_cache.json")
-    private fun versionsCacheKey(): String =
-        listOf(settings.value.baseUrl, settings.value.username, settings.value.softwareUploadPath).joinToString("\u0000")
+    private fun versionsCacheKey(connection: Settings = settings.value): String =
+        listOf(connection.baseUrl, connection.username, connection.softwareUploadPath).joinToString("\u0000")
+
+    private suspend fun readVersionsCache(key: String): VersionsCache? = withContext(Dispatchers.IO) {
+        try {
+            val file = listOf(versionsCacheFile(), File(app.cacheDir, "remote_versions_cache.json")).firstOrNull { it.isFile }
+                ?: return@withContext null
+            SyncJson.decodeFromString<VersionsCache>(file.readText()).takeIf { it.key == key }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+    }
 
     /** Builds per-app comparisons from a raw release list; shared by the network path and the disk cache. */
     private fun buildComparisons(localApps: List<InstalledApp>, versions: List<CatalogRelease>): List<AppVersionComparison> {
@@ -328,6 +343,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableSyncRunning = MutableStateFlow(false)
     val syncRunning = mutableSyncRunning.asStateFlow()
     private var versionsJob: Job? = null
+    private var versionRefreshPending = false
+    private var lastVersionsCache: VersionsCache? = null
     private var versionsRequested = false
     @Volatile private var versionsGeneration = 0L
     private val mutableDirectories = MutableStateFlow(RemoteDirectoriesState())
@@ -407,10 +424,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Keep backup-folder APK list in sync with rule changes (avoid stale entries from old folders).
         viewModelScope.launch { dao.observeRules().collect { runCatching { scanBackupApks(force = true) } } }
-        // On launch show local cache only (no network). Pages trigger on-demand refresh with staleness guard.
-        viewModelScope.launch {
-            if (settings.value.baseUrl.isNotBlank()) { showCachedArchivedFiles(); showCachedVersions() }
-        }
+        // The software page loads its version cache as part of the on-demand scan.
+        if (settings.value.baseUrl.isNotBlank()) showCachedArchivedFiles()
     }
 
     private fun sameMountPrefix(path: String, referenceRoot: String): Boolean {
@@ -423,6 +438,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private fun clearRemoteVersions() {
         versionsGeneration++
         versionsJob?.cancel()
+        versionsJob = null
+        versionRefreshPending = false
+        lastVersionsCache = null
         mutableVersions.value = RemoteVersionsState(sourcePaths = versionSources())
         archivedGeneration++
         archivedJob?.cancel()
@@ -435,17 +453,18 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showCachedVersions() {
-        if (mutableVersions.value.loaded) return
+        if (mutableVersions.value.loaded || versionsJob?.isActive == true) return
+        val generation = versionsGeneration
+        val key = versionsCacheKey()
         viewModelScope.launch {
-            runCatching {
-                val file = listOf(versionsCacheFile(), File(app.cacheDir, "remote_versions_cache.json")).firstOrNull { it.isFile } ?: return@launch
-                val cache = SyncJson.decodeFromString<VersionsCache>(file.readText())
-                if (cache.key != versionsCacheKey() || cache.versions.isEmpty()) return@launch
-                val localApps = runInterruptible(Dispatchers.IO) { applications.read() }
-                val comps = withContext(Dispatchers.IO) { buildComparisons(localApps, cache.versions) }
-                mutableVersions.value = mutableVersions.value.copy(sourcePaths = versionSources().map(::normalizeRemoteDirectory),
-                    loaded = true, comparisons = comps, allVersions = cache.versions, checkedAt = cache.savedAt, loading = false)
-            }
+            val cache = readVersionsCache(key) ?: return@launch
+            val comps = try { runInterruptible(Dispatchers.IO) { buildComparisons(applications.read(), cache.versions) } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { return@launch }
+            if (generation != versionsGeneration || key != versionsCacheKey() || mutableVersions.value.loaded) return@launch
+            lastVersionsCache = cache
+            mutableVersions.value = mutableVersions.value.copy(loaded = true, comparisons = comps,
+                allVersions = cache.versions, checkedAt = cache.savedAt)
         }
     }
 
@@ -467,13 +486,21 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     fun loadRemoteVersions(force: Boolean = false, silent: Boolean = false) {
         versionsRequested = true
         val sources = versionSources()
-        val freshEnough = mutableVersions.value.checkedAt > 0 && System.currentTimeMillis() - mutableVersions.value.checkedAt < 120_000
-        if (!force && mutableVersions.value.sourcePaths == sources && (versionsJob?.isActive == true ||
-                (mutableVersions.value.loaded && mutableVersions.value.error.isBlank() && freshEnough))) return
-        versionsJob?.cancel()
-        val generation = ++versionsGeneration
         val connection = settings.value
-        mutableVersions.value = mutableVersions.value.copy(sourcePaths = sources, loading = !silent, error = "", completedDirectories = 0, totalDirectories = 0)
+        val cacheKey = versionsCacheKey(connection)
+        if (versionsJob?.isActive == true) {
+            // A sync/settings-triggered refresh may need to see data written during this scan.
+            // Coalesce those invalidations into one following scan rather than aborting the active one.
+            if (force && silent) versionRefreshPending = true
+            if (force && !silent) mutableVersions.value = mutableVersions.value.copy(loading = true)
+            return
+        }
+        val freshEnough = mutableVersions.value.checkedAt > 0 && System.currentTimeMillis() - mutableVersions.value.checkedAt < 120_000
+        if (!force && mutableVersions.value.sourcePaths == sources && mutableVersions.value.loaded &&
+            mutableVersions.value.error.isBlank() && freshEnough) return
+        val generation = ++versionsGeneration
+        mutableVersions.value = mutableVersions.value.copy(sourcePaths = sources, loading = !silent || !mutableVersions.value.loaded,
+            error = "", completedDirectories = 0, totalDirectories = 0)
         versionsJob = viewModelScope.launch {
             try {
                 require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接，再读取远端版本" }
@@ -481,19 +508,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 val localApps = runInterruptible(Dispatchers.IO) { applications.read() }
                 require(localApps.isNotEmpty()) { "未读取到本机应用，请允许获取已安装应用信息后刷新" }
                 mutableApps.value = localApps
-                // Cache-first: render the last successful scan immediately, then refresh from the network.
-                if (generation == versionsGeneration && mutableVersions.value.comparisons.isEmpty()) {
-                    runCatching {
-                        val file = listOf(versionsCacheFile(), File(app.cacheDir, "remote_versions_cache.json")).firstOrNull { it.isFile }
-                        if (file != null) {
-                            val cache = SyncJson.decodeFromString<VersionsCache>(file.readText())
-                            if (cache.key == versionsCacheKey() && cache.versions.isNotEmpty()) {
-                                val cachedComparisons = withContext(Dispatchers.IO) { buildComparisons(localApps, cache.versions) }
-                                if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(
-                                    sourcePaths = roots, loading = !silent, loaded = true, comparisons = cachedComparisons, allVersions = cache.versions, checkedAt = cache.savedAt)
-                            }
-                        }
-                    }
+                // Display the last good result while checking the current directory listings.
+                val cache = lastVersionsCache?.takeIf { it.key == cacheKey } ?: readVersionsCache(cacheKey)
+                if (!mutableVersions.value.loaded && cache != null) {
+                    val comparisons = runInterruptible(Dispatchers.IO) { buildComparisons(localApps, cache.versions) }
+                    if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(
+                        sourcePaths = roots, loaded = true, comparisons = comparisons, allVersions = cache.versions, checkedAt = cache.savedAt)
                 }
                 val rulePaths = withContext(Dispatchers.IO) { dao.rules().filter { it.kind == "app" }.flatMap {
                     runCatching { val rule = SyncJson.decodeFromString<AppRule>(it.payload)
@@ -503,8 +523,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                         listOf(current) + extras
                     }.getOrDefault(emptyList())
                 }.filter(String::isNotBlank).distinct() }
-                var fetchedVersions: List<CatalogRelease> = emptyList()
-                val result: RemoteVersionsState? = withTimeoutOrNull(70_000) { runInterruptible(Dispatchers.IO) {
+                val fetched = withTimeoutOrNull(70_000) { runInterruptible(Dispatchers.IO) {
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取版本" }
                     check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问，再读取版本" }
@@ -512,31 +531,53 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                             tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        val catalog = RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true).readSources(roots, rulePaths) { done, total ->
-                            if (!silent && generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(completedDirectories = done, totalDirectories = total)
+                        val catalog = RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true,
+                            previousRecords = cache?.records.orEmpty()).readSources(roots, rulePaths) { done, total ->
+                            if (generation == versionsGeneration) mutableVersions.update { it.copy(completedDirectories = done, totalDirectories = total) }
                         }
-                        fetchedVersions = catalog.versions
-                        val comparisons = buildComparisons(localApps, catalog.versions)
-                        RemoteVersionsState(sourcePaths = roots, loaded = true, comparisons = comparisons, allVersions = catalog.versions, problems = catalog.problems,
-                            completedDirectories = catalog.directoryCount, totalDirectories = catalog.directoryCount, checkedAt = System.currentTimeMillis())
+                        catalog to buildComparisons(localApps, catalog.versions)
                     } finally { tunnel?.close() }
                 } }
-                if (result == null) {
-                    if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(loading = false, error = "读取超时（网络较慢），请稍后刷新重试")
+                if (generation != versionsGeneration) return@launch
+                if (fetched == null) {
+                    mutableVersions.value = mutableVersions.value.copy(loading = false, error = "读取超时（网络较慢），请稍后刷新重试")
                     return@launch
                 }
-                if (generation == versionsGeneration) {
-                    mutableVersions.value = result
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            versionsCacheFile().writeText(SyncJson.encodeToString(VersionsCache(versionsCacheKey(), System.currentTimeMillis(), fetchedVersions)))
-                        }
-                    }
+                val (catalog, comparisons) = fetched
+                val failure = catalog.problems.firstOrNull { !it.missingApk }
+                if (catalog.versions.isEmpty() && failure != null) {
+                    val reason = failure.message
+                    mutableVersions.value = mutableVersions.value.copy(loading = false, problems = catalog.problems,
+                        error = (if (mutableVersions.value.loaded) "远端读取失败，显示上次结果：" else "远端读取失败：") + reason)
+                    return@launch
                 }
+                val checkedAt = System.currentTimeMillis()
+                val snapshot = VersionsCache(cacheKey, checkedAt, catalog.versions, catalog.recordCache)
+                if (failure == null) {
+                    lastVersionsCache = snapshot
+                    try {
+                        withContext(Dispatchers.IO) { versionsCacheFile().writeText(SyncJson.encodeToString(snapshot)) }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* A cache write failure should not hide the completed scan. */ }
+                } else if (catalog.recordCache.isNotEmpty()) {
+                    // Reuse validated records from reachable directories without persisting a partial display snapshot.
+                    lastVersionsCache = cache?.copy(records = catalog.recordCache) ?: snapshot
+                }
+                if (generation == versionsGeneration) mutableVersions.value = RemoteVersionsState(sourcePaths = roots,
+                    loaded = true, comparisons = comparisons, allVersions = catalog.versions, problems = catalog.problems,
+                    completedDirectories = catalog.directoryCount, totalDirectories = catalog.directoryCount, checkedAt = checkedAt)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (exception: Exception) {
                 if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(loading = false,
                     error = exception.message?.take(250) ?: "版本读取失败，请刷新重试")
+            } finally {
+                if (generation == versionsGeneration) {
+                    versionsJob = null
+                    if (versionRefreshPending) {
+                        versionRefreshPending = false
+                        loadRemoteVersions(force = true, silent = true)
+                    }
+                }
             }
         }
     }
@@ -1262,7 +1303,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             trustedSigners = rule.trustedSigners.ifEmpty { signers })
         require(saved.trustedSigners.toSet() == signers.toSet()) { "本机软件签名已变化，请删除旧规则后重新添加以确认新来源" }
         dao.putRule(RuleEntity(saved.id, "app", SyncJson.encodeToString(saved)))
-        if (versionsRequested) loadRemoteVersions(force = true)
+        if (versionsRequested) loadRemoteVersions(force = true, silent = true)
         toast("软件规则已保存")
         onSaved()
     }
@@ -1278,7 +1319,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRule(id: String) = action {
         dao.deleteRule(id)
-        if (versionsRequested) loadRemoteVersions(force = true)
+        if (versionsRequested) loadRemoteVersions(force = true, silent = true)
         toast("规则已移除，远端归档保留")
     }
 
@@ -1387,7 +1428,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         try {
             withContext(Dispatchers.IO) { app.coordinator.publishLocalApk(rule) }
             notify("已上传本地安装包：${rule.name}")
-            if (versionsRequested) loadRemoteVersions(force = true)
+            if (versionsRequested) loadRemoteVersions(force = true, silent = true)
         } finally {
             mutableUploadingRules.value = mutableUploadingRules.value - rule.packageName
         }

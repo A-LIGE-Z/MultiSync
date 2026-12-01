@@ -36,17 +36,32 @@ class WebDavClientTest {
             val client = WebDavClient(server.url("/dav/").toString(), "u", "p", true)
             val xml = """<d:multistatus xmlns:d="DAV:">
                 <d:response><d:href>/dav/backups/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-                <d:response><d:href>/dav/backups/file%2Bname.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getcontentlength>42</d:getcontentlength></d:prop></d:propstat></d:response>
+                <d:response><d:href>/dav/backups/file%2Bname.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getcontentlength>42</d:getcontentlength></d:prop></d:propstat>
+                  <d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getetag>&quot;v1&quot;</d:getetag></d:prop></d:propstat>
+                  <d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:getetag>&quot;ignored&quot;</d:getetag></d:prop></d:propstat>
+                </d:response>
                 <d:response><d:href>https://other.invalid/dav/backups/evil</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
                 <d:response><d:href>/dav/backups/missing</d:href><d:propstat><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
                 </d:multistatus>"""
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            assertEquals(listOf(RemoteEntry("file+name.zip", false, 42)), client.list("backups"))
+            assertEquals(listOf(RemoteEntry("file+name.zip", false, 42, "\"v1\"")), client.list("backups"))
             val request = server.takeRequest()
             assertEquals("PROPFIND", request.method)
             assertEquals("1", request.getHeader("Depth"))
+            assertTrue(request.body.readUtf8().contains("<d:getetag/>"))
             assertEquals(Credentials.basic("u", "p", Charsets.UTF_8), request.getHeader("Authorization"))
         } finally { server.shutdown() }
+    }
+
+    @Test fun readsVersionValidatorsFromSuccessfulPropertyGroupsOnly() {
+        val client = WebDavClient("https://example.com/dav/", "u", "p")
+        val xml = """<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/releases/current.json</d:href>
+          <d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getcontentlength>42</d:getcontentlength></d:prop></d:propstat>
+          <d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getetag>&quot;v1&quot;</d:getetag></d:prop></d:propstat>
+          <d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:getetag>&quot;ignored&quot;</d:getetag></d:prop></d:propstat>
+          </d:response></d:multistatus>"""
+        assertEquals(listOf(RemoteEntry("current.json", false, 42, "\"v1\"")),
+            client.parseListing(xml.toByteArray(), client.url("releases")))
     }
 
     @Test fun traversalAndExternalEntitiesAreRejected() {

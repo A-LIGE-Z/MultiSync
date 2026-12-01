@@ -466,12 +466,11 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
     }
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"), model::startApkDownload)
     val locale = LocalConfiguration.current.locales[0]
-    LaunchedEffect(settings.baseUrl, settings.softwareUploadPath, settings.fileUploadPath) {
+    LaunchedEffect(settings.baseUrl, settings.softwareUploadPath) {
         model.observeApkDownloads()
-        model.loadInstalledApps(force = true)
-        model.showCachedVersions()
+        if (settings.baseUrl.isNotBlank()) model.loadRemoteVersions(silent = true)
+        else model.loadInstalledApps(force = true)
         model.scanBackupApks()
-        if (settings.baseUrl.isNotBlank()) model.loadRemoteVersions(force = false, silent = true)
     }
     LaunchedEffect(softwareTab, settings.baseUrl, settings.fileUploadPath) {
         if (softwareTab == 2) {

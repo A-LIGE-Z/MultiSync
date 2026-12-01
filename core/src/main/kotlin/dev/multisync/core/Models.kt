@@ -97,7 +97,7 @@ data class Release(
 )
 
 data class FileDigest(val sha256: String, val size: Long)
-data class RemoteEntry(val name: String, val isDirectory: Boolean, val size: Long)
+data class RemoteEntry(val name: String, val isDirectory: Boolean, val size: Long, val etag: String? = null)
 
 object VersionPolicy {
     fun isCompatible(release: Release, packageName: String, trustedSigners: Set<String>, sdk: Int, abis: Set<String>): Boolean =

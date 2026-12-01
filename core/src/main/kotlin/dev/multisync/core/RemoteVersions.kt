@@ -2,6 +2,7 @@ package dev.multisync.core
 
 import java.io.InterruptedIOException
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -11,11 +12,19 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class CatalogRelease(val directory: String, val release: Release)
-data class CatalogProblem(val path: String, val message: String)
-data class RemoteCatalog(val versions: List<CatalogRelease>, val problems: List<CatalogProblem>, val directoryCount: Int)
+data class CatalogProblem(val path: String, val message: String, val missingApk: Boolean = false)
+@Serializable
+data class CachedReleaseRecord(val etag: String, val release: Release)
+data class RemoteCatalog(
+    val versions: List<CatalogRelease>,
+    val problems: List<CatalogProblem>,
+    val directoryCount: Int,
+    val recordCache: Map<String, CachedReleaseRecord> = emptyMap(),
+)
 
 /** Only the newest N release records per directory are downloaded; keeps the scan cheap on high-latency links. */
 private const val MAX_RECORDS_PER_DIRECTORY = 30
+private class MissingReleaseApk : IllegalStateException("安装包已删除")
 
 /**
  * Reads committed release records only; it never transfers or modifies APKs.
@@ -27,81 +36,62 @@ class RemoteVersionCatalog(
     private val cloud: CloudGateway,
     private val parallelism: Int = 1,
     private val verifyApkExists: Boolean = false,
+    private val previousRecords: Map<String, CachedReleaseRecord> = emptyMap(),
 ) {
     fun read(parentPath: String, rulePaths: List<String> = emptyList(), progress: (Int, Int) -> Unit = { _, _ -> }): RemoteCatalog {
         return readSources(listOf(parentPath), rulePaths, progress)
     }
 
     fun readSources(parentPaths: List<String>, rulePaths: List<String> = emptyList(), progress: (Int, Int) -> Unit = { _, _ -> }): RemoteCatalog {
-        return if (parallelism <= 1) readSequential(parentPaths, rulePaths, progress)
-        else readParallel(parentPaths, rulePaths, progress)
-    }
-
-    private fun readSequential(parentPaths: List<String>, rulePaths: List<String>, progress: (Int, Int) -> Unit): RemoteCatalog {
-        val problems = mutableListOf<CatalogProblem>()
-        val directories = collectDirectories(parentPaths, rulePaths, problems)
-        progress(0, directories.size)
-        val versions = mutableListOf<CatalogRelease>()
-        var recordCount = 0
-        directories.forEachIndexed { index, directory ->
-            checkCancellation()
-            val releasesPath = remoteChildPath(directory, "releases")
-            val apkNames = if (verifyApkExists) attempt(directory, problems) { cloud.list(directory) }.orEmpty()
-                .filter { !it.isDirectory }.map { it.name }.toSet() else null
-            val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
-            recordCount += entries.size
-            check(recordCount <= 20000) { "版本记录总数过多，请缩小读取范围" }
-            entries.forEach { entry ->
-                checkCancellation()
-                readRecord(directory, releasesPath, entry.name, problems, apkNames)?.let(versions::add)
-            }
-            progress(index + 1, directories.size)
-        }
-        return RemoteCatalog(versions.distinct(), problems, directories.size)
-    }
-
-    private fun readParallel(parentPaths: List<String>, rulePaths: List<String>, progress: (Int, Int) -> Unit): RemoteCatalog {
         val problems = java.util.Collections.synchronizedList(mutableListOf<CatalogProblem>())
-        val directories = collectDirectories(parentPaths, rulePaths, problems)
+        val recordCache = ConcurrentHashMap<String, CachedReleaseRecord>()
+        val parentListings = mutableMapOf<String, List<RemoteEntry>>()
+        val directories = collectDirectories(parentPaths, rulePaths, problems, parentListings)
         progress(0, directories.size)
 
         val releasesByDir = arrayOfNulls<List<RemoteEntry>>(directories.size)
         val filesByDir = arrayOfNulls<Set<String>>(directories.size)
-        val listed = AtomicInteger(0)
+        val completed = AtomicInteger(0)
+        // Keep empty/failed directories from leaving progress short of the total.
+        fun completeDirectory() = synchronized(completed) { progress(completed.incrementAndGet(), directories.size) }
         forEachParallel(directories) { index, directory ->
             checkCancellation()
             val releasesPath = remoteChildPath(directory, "releases")
-            releasesByDir[index] = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
-            if (verifyApkExists) {
-                filesByDir[index] = attempt(directory, problems) { cloud.list(directory) }.orEmpty()
+            val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
+            releasesByDir[index] = entries
+            if (entries.isEmpty()) {
+                completeDirectory()
+            } else if (verifyApkExists) {
+                filesByDir[index] = (parentListings[directory] ?: attempt(directory, problems) { cloud.list(directory) }).orEmpty()
                     .filter { !it.isDirectory }.map { it.name }.toSet()
             }
-            progress(listed.incrementAndGet(), directories.size)
         }
 
-        var recordCount = 0
-        val tasks = ArrayList<Triple<Int, String, String>>()
-        directories.forEachIndexed { index, directory ->
-            val releasesPath = remoteChildPath(directory, "releases")
-            releasesByDir[index].orEmpty().forEach { entry -> tasks.add(Triple(index, releasesPath, entry.name)) }
-            recordCount += releasesByDir[index].orEmpty().size
+        val remaining = java.util.concurrent.atomic.AtomicIntegerArray(directories.size)
+        val tasks = ArrayList<Pair<Int, RemoteEntry>>()
+        releasesByDir.forEachIndexed { index, entries ->
+            remaining.set(index, entries.orEmpty().size)
+            entries.orEmpty().forEach { tasks.add(index to it) }
         }
-        check(recordCount <= 20000) { "版本记录总数过多，请缩小读取范围" }
+        check(tasks.size <= 20000) { "版本记录总数过多，请缩小读取范围" }
 
         val versionsByTask = arrayOfNulls<CatalogRelease>(tasks.size)
-        forEachParallel(tasks) { index, task ->
+        forEachParallel(tasks) { index, (directoryIndex, entry) ->
             checkCancellation()
-            val directory = directories[task.first]
-            versionsByTask[index] = readRecord(directory, task.second, task.third, problems, filesByDir[task.first])
+            val directory = directories[directoryIndex]
+            versionsByTask[index] = readRecord(directory, entry, problems, filesByDir[directoryIndex], recordCache)
+            if (remaining.decrementAndGet(directoryIndex) == 0) completeDirectory()
         }
-        val versions = versionsByTask.filterNotNull()
-        return RemoteCatalog(versions.distinct(), problems.toList(), directories.size)
+        return RemoteCatalog(versionsByTask.filterNotNull().distinct(), problems.toList(), directories.size, recordCache.toMap())
     }
 
-    private fun collectDirectories(parentPaths: List<String>, rulePaths: List<String>, problems: MutableList<CatalogProblem>): List<String> {
+    private fun collectDirectories(
+        parentPaths: List<String>, rulePaths: List<String>, problems: MutableList<CatalogProblem>,
+        parentListings: MutableMap<String, List<RemoteEntry>>,
+    ): List<String> {
         val directories = linkedSetOf<String>()
         parentPaths.map(::normalizeRemoteDirectory).distinct().forEach { parent ->
-            val children = attempt(parent, problems) { cloud.list(parent) }.orEmpty()
+            val children = attempt(parent, problems) { cloud.list(parent) }?.also { parentListings[parent] = it }.orEmpty()
             check(children.count { it.isDirectory } <= 500) { "软件目录过多，请缩小读取范围" }
             if (children.any { it.isDirectory && it.name == "releases" }) directories.add(parent)
             children.filter { it.isDirectory && it.name !in setOf("releases", "packages", "objects", "records", PRIVATE_DATA_DIR) }.forEach {
@@ -121,10 +111,16 @@ class RemoteVersionCatalog(
         return all.sortedByDescending { entry -> entry.name.substringBefore('-').toLongOrNull() ?: -1L }.take(MAX_RECORDS_PER_DIRECTORY)
     }
 
-    private fun readRecord(directory: String, releasesPath: String, entryName: String, problems: MutableList<CatalogProblem>, apkNames: Set<String>? = null): CatalogRelease? {
-        val recordPath = remoteChildPath(releasesPath, entryName)
+    private fun readRecord(
+        directory: String, entry: RemoteEntry, problems: MutableList<CatalogProblem>, apkNames: Set<String>?,
+        recordCache: MutableMap<String, CachedReleaseRecord>,
+    ): CatalogRelease? {
+        val recordPath = remoteChildPath(directory, "releases/${entry.name}")
+        // Weak or absent validators are not enough to establish that the record bytes are unchanged.
+        val etag = entry.etag?.takeIf { it.length >= 2 && it.first() == '"' && it.last() == '"' }
         return attempt(recordPath, problems) {
-            val release = SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath, 64 * 1024).toString(Charsets.UTF_8))
+            val cached = previousRecords[recordPath]?.takeIf { etag != null && it.etag == etag }
+            val release = cached?.release ?: SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath, 64 * 1024).toString(Charsets.UTF_8))
             validatePackageName(release.packageName)
             val resolvedApkPath = resolveReleaseApkPath(directory, release)
             check(release.schema == 1 && release.versionCode >= 0 && release.size > 0 && release.minSdk > 0 &&
@@ -135,8 +131,10 @@ class RemoteVersionCatalog(
                 // A release whose APK was removed remotely must not appear as available.
                 val apkName = resolvedRelease.apkPath.substringAfterLast('/')
                 // A release APK may live at the top of the app folder (named) or under packages/ (content-addressed).
-                check((apkNames != null && apkNames.contains(apkName)) || cloud.exists(resolvedRelease.apkPath)) { "安装包已删除" }
+                val listed = resolvedRelease.apkPath == remoteChildPath(directory, apkName) && apkNames?.contains(apkName) == true
+                if (!listed && !cloud.exists(resolvedRelease.apkPath)) throw MissingReleaseApk()
             }
+            if (etag != null) recordCache[recordPath] = CachedReleaseRecord(etag, release)
             CatalogRelease(directory, resolvedRelease)
         }
     }
@@ -179,7 +177,7 @@ class RemoteVersionCatalog(
                     attemptIndex++
                     continue
                 }
-                problems.add(CatalogProblem(path, message.take(180)))
+                problems.add(CatalogProblem(path, message.take(180), missingApk = exception is MissingReleaseApk))
                 return null
             }
         }

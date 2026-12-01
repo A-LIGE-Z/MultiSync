@@ -181,6 +181,69 @@ class RemoteVersionsTest {
         assertEquals(phoneDir, result.versions.single().directory)
     }
 
+    @Test fun unchangedStrongEtagsSaveRecordDownloadsButDoNotHideDeletedApks() {
+        val cloud = MemoryCloud()
+        val releasesPath = "$directory/releases"
+        val recordPath = "$releasesPath/current.json"
+        val first = release(20).let { it.copy(apkPath = namedApkPath(directory, it.label, it.versionName, it.versionCode)) }
+        fun publish(release: Release, tag: String) {
+            cloud.listings[directory] = listOf(RemoteEntry("releases", true, 0), RemoteEntry(release.apkPath.substringAfterLast('/'), false, release.size))
+            cloud.listings[releasesPath] = listOf(RemoteEntry("current.json", false, 100, tag))
+            cloud.bytes[recordPath] = SyncJson.encodeToString(release).toByteArray()
+        }
+        fun scan(previous: Map<String, CachedReleaseRecord> = emptyMap()) =
+            RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true, previousRecords = previous).read(directory)
+
+        publish(first, "\"first\"")
+        val cold = scan()
+        assertEquals(listOf(recordPath), cloud.reads)
+        assertEquals(listOf(directory, releasesPath), cloud.listCalls)
+
+        cloud.reads.clear()
+        val warm = scan(cold.recordCache)
+        assertEquals(cold.versions, warm.versions)
+        assertTrue(cloud.reads.isEmpty())
+
+        val second = first.copy(publishedAt = 200)
+        publish(second, "\"second\"")
+        val changed = scan(warm.recordCache)
+        assertEquals(second, changed.versions.single().release)
+        assertEquals(listOf(recordPath), cloud.reads)
+
+        cloud.reads.clear()
+        cloud.listings[directory] = listOf(RemoteEntry("releases", true, 0))
+        cloud.existence[first.apkPath] = false
+        val missingApk = scan(changed.recordCache)
+        assertTrue(cloud.reads.isEmpty())
+        assertTrue(missingApk.versions.isEmpty())
+        assertEquals("安装包已删除", missingApk.problems.single().message)
+        assertTrue(missingApk.recordCache.isEmpty())
+    }
+
+    @Test fun weakOrMissingEtagsStillReadRecordsAndRemovedRecordsAreNotReused() {
+        val cloud = MemoryCloud()
+        val releasesPath = "$directory/releases"
+        val recordPath = "$releasesPath/current.json"
+        val record = release()
+        cloud.bytes[recordPath] = SyncJson.encodeToString(record).toByteArray()
+        val previous = mapOf(recordPath to CachedReleaseRecord("\"previous\"", record.copy(publishedAt = 0)))
+        val reader = RemoteVersionCatalog(cloud, previousRecords = previous)
+        for (tag in listOf(null, "W/\"previous\"")) {
+            cloud.reads.clear()
+            cloud.listings[releasesPath] = listOf(RemoteEntry("current.json", false, 100, tag))
+            val result = reader.readSources(emptyList(), listOf(directory))
+            assertEquals(listOf(recordPath), cloud.reads)
+            assertEquals(record, result.versions.single().release)
+            assertTrue(result.recordCache.isEmpty())
+        }
+        cloud.reads.clear()
+        cloud.listings[releasesPath] = emptyList()
+        val removed = reader.readSources(emptyList(), listOf(directory))
+        assertTrue(removed.versions.isEmpty())
+        assertTrue(removed.recordCache.isEmpty())
+        assertTrue(cloud.reads.isEmpty())
+    }
+
     private fun listing(parent: String, name: String, collection: Boolean) = """<d:multistatus xmlns:d="DAV:"><d:response><d:href>$parent/$name</d:href>
         <d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype>${if (collection) "<d:collection/>" else ""}</d:resourcetype>
         <d:getcontentlength>100</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"""
@@ -189,10 +252,16 @@ class RemoteVersionsTest {
         val listings = mutableMapOf<String, List<RemoteEntry>>()
         val bytes = mutableMapOf<String, ByteArray>()
         val failures = mutableSetOf<String>()
-        val reads = mutableListOf<String>()
-        override fun list(path: String): List<RemoteEntry> { check(path !in failures) { "HTTP 401" }; return listings[path].orEmpty() }
+        val reads = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val listCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val existence = mutableMapOf<String, Boolean>()
+        override fun list(path: String): List<RemoteEntry> {
+            listCalls.add(path)
+            check(path !in failures) { "HTTP 401" }
+            return listings[path].orEmpty()
+        }
         override fun open(path: String): InputStream { reads.add(path); return bytes.getValue(path).inputStream() }
-        override fun exists(path: String): Boolean = error("Version browsing must not inspect APKs")
+        override fun exists(path: String): Boolean = existence[path] ?: error("Unexpected APK existence check: $path")
         override fun putFile(path: String, file: File): Unit = error("Version browsing must not write files")
         override fun putBytes(path: String, bytes: ByteArray): Unit = error("Version browsing must not publish records")
     }
