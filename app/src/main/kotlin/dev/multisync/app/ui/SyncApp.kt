@@ -328,7 +328,7 @@ private fun OverviewPage(settings: Settings, appCount: Int, backupCount: Int, lo
                 Icon(Icons.Outlined.Sync, null, Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     AppText(if (settings.baseUrl.isBlank()) "连接存储，开始同步" else status, weight = FontWeight.SemiBold, maxLines = 2)
-                    AppText(if (settings.baseUrl.isBlank()) "通过 OpenList 管理软件与备份" else "每 ${settings.intervalMinutes} 分钟检查", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    AppText(if (settings.baseUrl.isBlank()) "通过 OpenList 管理软件与备份" else scheduleSummary(settings) + "检查", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -2212,7 +2212,7 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow("OpenList 连接", if (settings.baseUrl.isBlank()) "尚未配置" else "已配置", Icons.Outlined.Cloud) { open("connection") }
             GroupDivider()
-            MenuRow("设备与调度", "${settings.deviceName} · 每 ${settings.intervalMinutes} 分钟", Icons.Outlined.Schedule) { open("schedule") }
+            MenuRow("设备与调度", "${settings.deviceName} · ${scheduleSummary(settings)}", Icons.Outlined.Schedule) { open("schedule") }
             GroupDivider()
             MenuRow("配置备份", "导出备份、导入恢复", Icons.Outlined.SettingsBackupRestore) { open("configuration-backup") }
             GroupDivider()
@@ -2423,6 +2423,14 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
         }
         UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "仅影响「自动检查」：开启后只在 Wi‑Fi 等不计流量网络自动同步，关闭则移动数据也会自动同步。手动检查不受此限制，请注意流量消耗") }
     }
+}
+
+private fun scheduleSummary(settings: Settings): String {
+    if (settings.scheduleMode == "weekly" && settings.weeklyDays.isNotEmpty()) {
+        return weeklyScheduleSummary(settings.weeklyDays.toSet(), settings.weeklyHour.toString(), settings.weeklyMinute.toString())
+    }
+    val (value, unit) = privateIntervalDisplay(settings.intervalMinutes)
+    return if (value == "0") "每次检查" else "每 $value $unit"
 }
 
 private fun weeklyScheduleSummary(days: Set<Int>, hour: String, minute: String): String {
