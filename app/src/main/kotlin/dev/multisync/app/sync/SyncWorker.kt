@@ -95,6 +95,8 @@ object SyncScheduler {
     private const val LEGACY_PERIODIC = "periodic-sync"
     private const val PERIODIC_APPS = "periodic-sync-apps"
     private const val PERIODIC_BACKUPS = "periodic-sync-backups"
+    private const val WEEKLY_APPS_PREFIX = "weekly-apps-"
+    private const val WEEKLY_BACKUPS_PREFIX = "weekly-backups-"
     private const val MANUAL_ALL = "manual-sync"
     internal const val MANUAL_APPS = "manual-sync-apps"
     internal const val MANUAL_BACKUPS = "manual-sync-backups"
@@ -117,13 +119,34 @@ object SyncScheduler {
     fun schedule(context: Context, settings: Settings) {
         val manager = WorkManager.getInstance(context)
         manager.cancelUniqueWork(LEGACY_PERIODIC)
+        for (day in 1..7) {
+            manager.cancelUniqueWork(WEEKLY_APPS_PREFIX + day)
+            manager.cancelUniqueWork(WEEKLY_BACKUPS_PREFIX + day)
+        }
         if (settings.baseUrl.isBlank()) {
             manager.cancelUniqueWork(PERIODIC_APPS)
             manager.cancelUniqueWork(PERIODIC_BACKUPS)
             return
         }
-        val interval = settings.intervalMinutes.coerceAtLeast(15)
         val constraint = constraints(settings)
+        val weekly = settings.scheduleMode == "weekly" && settings.weeklyDays.isNotEmpty()
+        if (weekly) {
+            manager.cancelUniqueWork(PERIODIC_APPS)
+            manager.cancelUniqueWork(PERIODIC_BACKUPS)
+            settings.weeklyDays.filter { it in 1..7 }.distinct().forEach { day ->
+                listOf(WEEKLY_APPS_PREFIX to SyncScope.APPS, WEEKLY_BACKUPS_PREFIX to SyncScope.BACKUPS).forEach { (prefix, scope) ->
+                    val request = PeriodicWorkRequestBuilder<SyncWorker>(7, TimeUnit.DAYS)
+                        .setInputData(workDataOf("scope" to scope.name))
+                        .setConstraints(constraint)
+                        .setInitialDelay(delayUntilWeekly(day, settings.weeklyHour, settings.weeklyMinute), TimeUnit.MILLISECONDS)
+                        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                        .build()
+                    manager.enqueueUniquePeriodicWork(prefix + day, ExistingPeriodicWorkPolicy.UPDATE, request)
+                }
+            }
+            return
+        }
+        val interval = settings.intervalMinutes.coerceAtLeast(15)
         listOf(PERIODIC_APPS to SyncScope.APPS, PERIODIC_BACKUPS to SyncScope.BACKUPS).forEach { (name, scope) ->
             val request = PeriodicWorkRequestBuilder<SyncWorker>(interval, TimeUnit.MINUTES)
                 .setInputData(workDataOf("scope" to scope.name))
@@ -132,6 +155,19 @@ object SyncScheduler {
                 .build()
             manager.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE, request)
         }
+    }
+
+    private fun delayUntilWeekly(day: Int, hour: Int, minute: Int): Long {
+        val now = java.util.Calendar.getInstance()
+        val target = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+            set(java.util.Calendar.MINUTE, minute.coerceIn(0, 59))
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        target.set(java.util.Calendar.DAY_OF_WEEK, if (day == 7) java.util.Calendar.SUNDAY else java.util.Calendar.MONDAY + (day - 1))
+        if (target.timeInMillis <= now.timeInMillis) target.add(java.util.Calendar.DATE, 7)
+        return target.timeInMillis - now.timeInMillis
     }
 
     internal fun cancelQueued(context: Context, scope: SyncScope): Operation =

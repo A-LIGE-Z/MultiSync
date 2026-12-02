@@ -38,6 +38,10 @@ data class Settings(
     val sshEnabled: Boolean = false,
     val hasSshTunnel: Boolean = false,
     val autoInstallDownloads: Boolean = true,
+    val scheduleMode: String = "interval",
+    val weeklyDays: List<Int> = emptyList(),
+    val weeklyHour: Int = 8,
+    val weeklyMinute: Int = 0,
 )
 
 internal class ConnectionSnapshot(val settings: Settings, val password: String, val tunnel: SshTunnelConfig?) {
@@ -62,7 +66,7 @@ class SettingsStore(context: Context) {
         return Settings(
             baseUrl = baseUrl,
             username = preferences.getString("username", "") ?: "",
-            deviceId = id, deviceName = preferences.getString("device_name", Build.MODEL) ?: Build.MODEL,
+            deviceId = id, deviceName = Build.MODEL,
             intervalMinutes = preferences.getLong("interval", 30),
             unmeteredOnly = preferences.getBoolean("unmetered", true),
             allowHttp = preferences.getBoolean("allow_http", false),
@@ -72,6 +76,10 @@ class SettingsStore(context: Context) {
             fileUploadPath = preferences.getString("file_upload_path", "多端同步/backups") ?: "多端同步/backups",
             sshEnabled = preferences.getBoolean("ssh_enabled", false) && !isLoopbackUrl(baseUrl), hasSshTunnel = preferences.contains("ssh_tunnel"),
             autoInstallDownloads = preferences.getBoolean("auto_install_downloads", true),
+            scheduleMode = preferences.getString("schedule_mode", "interval") ?: "interval",
+            weeklyDays = (preferences.getString("weekly_days", "") ?: "").split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..7 }.distinct(),
+            weeklyHour = preferences.getInt("weekly_hour", 8).coerceIn(0, 23),
+            weeklyMinute = preferences.getInt("weekly_minute", 0).coerceIn(0, 59),
         )
     }
 
@@ -89,13 +97,17 @@ class SettingsStore(context: Context) {
         val effectiveSsh = settings.sshEnabled && !isLoopbackUrl(settings.baseUrl)
         if (effectiveSsh) tunnel().validate(settings.baseUrl)
         val editor = preferences.edit().putString("base_url", if (settings.baseUrl.isBlank()) "" else normalizeWebDavUrl(settings.baseUrl))
-            .putString("username", settings.username.trim()).putString("device_name", settings.deviceName.trim())
+            .putString("username", settings.username.trim()).putString("device_name", Build.MODEL)
             .putLong("interval", settings.intervalMinutes).putBoolean("unmetered", settings.unmeteredOnly)
             .putBoolean("allow_http", settings.allowHttp).putString("theme", settings.theme)
             .putString("software_upload_path", normalizeRemoteDirectory(settings.softwareUploadPath))
             .putString("file_upload_path", normalizeRemoteDirectory(settings.fileUploadPath))
             .putBoolean("ssh_enabled", effectiveSsh)
             .putBoolean("auto_install_downloads", settings.autoInstallDownloads)
+            .putString("schedule_mode", settings.scheduleMode)
+            .putString("weekly_days", settings.weeklyDays.joinToString(","))
+            .putInt("weekly_hour", settings.weeklyHour)
+            .putInt("weekly_minute", settings.weeklyMinute)
         if (!newPassword.isNullOrEmpty()) {
             editor.putString("password", seal(newPassword))
         }

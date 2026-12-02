@@ -2343,16 +2343,94 @@ private fun UploadDirectoryField(label: String, value: String, change: (String) 
 
 @Composable
 private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () -> Unit) {
-    var name by rememberSaveable(initial.deviceName) { mutableStateOf(initial.deviceName) }
-    var interval by rememberSaveable(initial.intervalMinutes) { mutableStateOf(initial.intervalMinutes.toString()) }
+    val modelName = remember { android.os.Build.MODEL }
+    val intervalParts = privateIntervalDisplay(initial.intervalMinutes)
+    var intervalText by rememberSaveable(initial.intervalMinutes) { mutableStateOf(intervalParts.first) }
+    var intervalUnit by rememberSaveable(initial.intervalMinutes) { mutableStateOf(intervalParts.second) }
+    var mode by rememberSaveable(initial.scheduleMode) { mutableStateOf(if (initial.scheduleMode == "weekly") "weekly" else "interval") }
+    var days by remember(initial.weeklyDays) { mutableStateOf(initial.weeklyDays.toSet()) }
+    var hour by rememberSaveable(initial.weeklyHour) { mutableStateOf(initial.weeklyHour.toString().padStart(2, '0')) }
+    var minute by rememberSaveable(initial.weeklyMinute) { mutableStateOf(initial.weeklyMinute.toString().padStart(2, '0')) }
     var unmetered by rememberSaveable(initial.unmeteredOnly) { mutableStateOf(initial.unmeteredOnly) }
-    EditorLayout("保存设置", { model.savePreferences(initial.copy(deviceName = name, intervalMinutes = interval.toLongOrNull() ?: 0, unmeteredOnly = unmetered), close) }) {
-        UiCard { Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            EditField("本机名称", name, { name = it })
-            EditField("检查周期（分钟）", interval, { interval = it }, "至少 15 分钟，系统休眠时可能延迟", KeyboardType.Number)
-        } }
+    EditorLayout("保存设置", {
+        val h = hour.toIntOrNull(); val m = minute.toIntOrNull()
+        if (mode == "weekly" && days.isEmpty()) { model.toast("请选择至少一个星期"); return@EditorLayout }
+        if (mode == "weekly" && (h == null || h !in 0..23 || m == null || m !in 0..59)) {
+            model.toast("时间格式不正确，小时 0-23，分钟 0-59"); return@EditorLayout
+        }
+        model.savePreferences(initial.copy(deviceName = modelName,
+            intervalMinutes = privateIntervalMinutes(intervalText, intervalUnit).coerceAtLeast(15),
+            scheduleMode = mode, weeklyDays = days.sorted(), weeklyHour = h ?: 8, weeklyMinute = m ?: 0,
+            unmeteredOnly = unmetered))
+        close()
+    }) {
+        UiCard {
+            AppText("本机名称", size = 12.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            Spacer(Modifier.height(4.dp))
+            AppText(modelName, size = 15.sp, weight = FontWeight.Medium)
+            AppText("自动读取手机型号，无需手动填写", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+        SectionLabel("检查周期")
+        UiCard(padding = PaddingValues(0.dp)) {
+            Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("按间隔", { mode = "interval" }, Modifier.weight(1f), compact = true, primary = mode == "interval")
+                ActionButton("按周", { mode = "weekly" }, Modifier.weight(1f), compact = true, primary = mode == "weekly")
+            }
+            GroupDivider()
+            if (mode == "interval") {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        AppText("每隔", size = 14.sp, weight = FontWeight.Medium)
+                        AppText(privateIntervalSummary(intervalText, intervalUnit), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
+                    TextField(intervalText, { intervalText = it.filter(Char::isDigit).take(6) }, label = "", singleLine = true,
+                        insideMargin = DpSize(10.dp, 8.dp), cornerRadius = 12.dp,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = MiuixTheme.textStyles.main.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                        modifier = Modifier.width(76.dp).heightIn(min = 44.dp))
+                    IntervalUnitSelector(intervalUnit, true) { intervalUnit = it }
+                }
+                AppText("至少 15 分钟；系统休眠时可能延迟。", Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            } else {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AppText("选择星期（可多选）", size = 12.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1 to "一", 2 to "二", 3 to "三", 4 to "四", 5 to "五", 6 to "六", 7 to "日").forEach { (d, label) ->
+                            ActionButton("周$label", { days = if (d in days) days - d else days + d }, compact = true, primary = d in days)
+                        }
+                    }
+                    AppText("执行时间", size = 12.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextField(hour, { hour = it.filter(Char::isDigit).take(2) }, label = "时", singleLine = true,
+                            insideMargin = DpSize(10.dp, 8.dp), cornerRadius = 12.dp,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = MiuixTheme.textStyles.main.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                            modifier = Modifier.width(72.dp).heightIn(min = 44.dp))
+                        AppText(":", size = 16.sp, weight = FontWeight.Medium)
+                        TextField(minute, { minute = it.filter(Char::isDigit).take(2) }, label = "分", singleLine = true,
+                            insideMargin = DpSize(10.dp, 8.dp), cornerRadius = 12.dp,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = MiuixTheme.textStyles.main.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                            modifier = Modifier.width(72.dp).heightIn(min = 44.dp))
+                        AppText(weeklyScheduleSummary(days, hour, minute), Modifier.weight(1f), size = 12.sp,
+                            color = MiuixTheme.colorScheme.primary, maxLines = 2)
+                    }
+                    AppText("到点后自动执行一次检查；设备休眠时可能延迟。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+            }
+        }
         UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "仅影响「自动检查」：开启后只在 Wi‑Fi 等不计流量网络自动同步，关闭则移动数据也会自动同步。手动检查不受此限制，请注意流量消耗") }
     }
+}
+
+private fun weeklyScheduleSummary(days: Set<Int>, hour: String, minute: String): String {
+    if (days.isEmpty()) return "尚未选择星期"
+    val names = mapOf(1 to "一", 2 to "二", 3 to "三", 4 to "四", 5 to "五", 6 to "六", 7 to "日")
+    val label = days.sorted().joinToString("、") { "周${names[it]}" }
+    val h = hour.toIntOrNull(); val m = minute.toIntOrNull()
+    val time = if (h != null && m != null) String.format(java.util.Locale.US, "%02d:%02d", h, m) else "--:--"
+    return "$label $time"
 }
 
 @Composable
