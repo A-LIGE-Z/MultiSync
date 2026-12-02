@@ -1975,8 +1975,28 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
         { path -> softwarePath = path; choosingDefaultDir = false }, { choosingDefaultDir = false })
 }
 
+private fun privateIntervalSummary(text: String, unit: String): String {
+    val value = text.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    return if (value <= 0L) "每次检查都备份" else "每 $value $unit 备份一次"
+}
+
+@Composable
+private fun IntervalUnitSelector(selected: String, enabled: Boolean, onSelect: (String) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    Row(Modifier.clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainerHigh).padding(2.dp)) {
+        listOf("天", "时", "分").forEach { unit ->
+            val on = unit == selected
+            Box(Modifier.clip(RoundedCornerShape(8.dp)).background(if (on) colors.primary else Color.Transparent)
+                .clickable(enabled = enabled) { onSelect(unit) }.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                AppText(unit, size = 12.sp, weight = FontWeight.Medium,
+                    color = if (on) Color.White else if (enabled) colors.onSurface else colors.onSurfaceVariantSummary)
+            }
+        }
+    }
+}
+
 private fun privateIntervalDisplay(minutes: Long): Pair<String, String> = when {
-    minutes <= 0 -> "" to "分"
+    minutes <= 0 -> "0" to "分"
     minutes % 1440L == 0L -> (minutes / 1440L).toString() to "天"
     minutes % 60L == 0L -> (minutes / 60L).toString() to "时"
     else -> minutes.toString() to "分"
@@ -2060,21 +2080,24 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             if (privateData) {
                 GroupDivider()
                 val intervalEditable = rootOk == true
-                Column(Modifier.padding(16.dp).alpha(if (intervalEditable) 1f else 0.45f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AppText("备份间隔", size = 12.sp, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) {
-                            EditField("每", intervalText, { if (intervalEditable) intervalText = it.filter(Char::isDigit).take(6) },
-                                "留空或 0 表示每次检查都备份")
-                        }
-                        listOf("天", "时", "分").forEach { unit ->
-                            ActionButton(unit, { if (intervalEditable) intervalUnit = unit }, compact = true,
-                                primary = intervalUnit == unit, enabled = intervalEditable)
-                        }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).alpha(if (intervalEditable) 1f else 0.45f),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        AppText("备份间隔", size = 14.sp, weight = FontWeight.Medium)
+                        AppText(if (intervalEditable) privateIntervalSummary(intervalText, intervalUnit)
+                            else "需要 Root 权限后才能设置", size = 11.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
                     }
-                    AppText(if (intervalEditable) "只有距上次成功备份超过该间隔，才会随检查一并备份私有目录；手动「立即备份」不受限制。"
-                        else "需要 Root 权限后才能设置备份间隔。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+                    TextField(intervalText, { if (intervalEditable) intervalText = it.filter(Char::isDigit).take(6) },
+                        label = "", singleLine = true, insideMargin = DpSize(10.dp, 8.dp), cornerRadius = 12.dp,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = MiuixTheme.textStyles.main.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                        modifier = Modifier.width(76.dp).heightIn(min = 44.dp))
+                    IntervalUnitSelector(intervalUnit, intervalEditable) { intervalUnit = it }
                 }
+                AppText(if (intervalEditable) "只有距上次成功备份超过该间隔才随检查备份；手动「立即备份」不受限制。"
+                    else "该功能需要 Root 权限。", Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
             }
         }
         if (split) AppText("分包应用可订阅兼容的通用安装包。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
