@@ -2343,7 +2343,8 @@ private fun UploadDirectoryField(label: String, value: String, change: (String) 
 
 @Composable
 private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () -> Unit) {
-    val modelName = remember { android.os.Build.MODEL }
+    val deviceContext = LocalContext.current
+    val modelName = remember(deviceContext) { dev.multisync.app.data.DeviceName.display(deviceContext) }
     val intervalParts = privateIntervalDisplay(initial.intervalMinutes)
     var intervalText by rememberSaveable(initial.intervalMinutes) { mutableStateOf(intervalParts.first) }
     var intervalUnit by rememberSaveable(initial.intervalMinutes) { mutableStateOf(intervalParts.second) }

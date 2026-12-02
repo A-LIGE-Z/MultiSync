@@ -49,6 +49,7 @@ internal class ConnectionSnapshot(val settings: Settings, val password: String, 
 }
 
 class SettingsStore(context: Context) {
+    private val appContext = context.applicationContext
     private val preferences = context.getSharedPreferences("sync_settings", Context.MODE_PRIVATE)
     private val alias = "multisync_webdav_password"
     private val mutable = MutableStateFlow(load())
@@ -66,7 +67,7 @@ class SettingsStore(context: Context) {
         return Settings(
             baseUrl = baseUrl,
             username = preferences.getString("username", "") ?: "",
-            deviceId = id, deviceName = Build.MODEL,
+            deviceId = id, deviceName = DeviceName.display(appContext),
             intervalMinutes = preferences.getLong("interval", 30),
             unmeteredOnly = preferences.getBoolean("unmetered", true),
             allowHttp = preferences.getBoolean("allow_http", false),
@@ -97,7 +98,7 @@ class SettingsStore(context: Context) {
         val effectiveSsh = settings.sshEnabled && !isLoopbackUrl(settings.baseUrl)
         if (effectiveSsh) tunnel().validate(settings.baseUrl)
         val editor = preferences.edit().putString("base_url", if (settings.baseUrl.isBlank()) "" else normalizeWebDavUrl(settings.baseUrl))
-            .putString("username", settings.username.trim()).putString("device_name", Build.MODEL)
+            .putString("username", settings.username.trim()).putString("device_name", DeviceName.display(appContext))
             .putLong("interval", settings.intervalMinutes).putBoolean("unmetered", settings.unmeteredOnly)
             .putBoolean("allow_http", settings.allowHttp).putString("theme", settings.theme)
             .putString("software_upload_path", normalizeRemoteDirectory(settings.softwareUploadPath))
