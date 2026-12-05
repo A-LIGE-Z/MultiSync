@@ -889,7 +889,9 @@ class SyncCoordinator(private val application: SyncApplication) {
             if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
                 log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传", runId = runId, scope = SyncScope.APPS)
             } else {
-                check(installed.applicationInfo?.splitSourceDirs.isNullOrEmpty()) { "此软件使用分包安装，首版暂不发布分包；请使用官方通用 APK" }
+                if (!installed.applicationInfo?.splitSourceDirs.isNullOrEmpty()) {
+                    log(rule.name, "跳过发布", "分包应用暂不支持发布，仅检查远端更新", runId = runId, scope = SyncScope.APPS)
+                } else {
                 val originalApk = File(checkNotNull(installed.applicationInfo?.sourceDir))
                 currentFile(SyncScope.APPS, rule.name, exportName, stage = "准备本地副本")
                 val temporary = runInterruptible(Dispatchers.IO) {
@@ -957,6 +959,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                 } catch (conflict: RemoteContentConflict) {
                     log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", runId = runId, scope = SyncScope.APPS)
                 } finally { temporary.delete() }
+            }
             }
         }
         setStage(SyncScope.APPS, "检查更新")
