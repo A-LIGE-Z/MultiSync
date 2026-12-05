@@ -109,6 +109,16 @@ class RemoteVersionsTest {
         } finally { server.shutdown() }
     }
 
+    @Test fun privateDataDirectoryIsDetectedEvenWhenTheAppHasNoReleaseRecords() {
+        val cloud = MemoryCloud()
+        cloud.listings["多端同步/apps"] = listOf(RemoteEntry("Demo", true, 0))
+        cloud.listings["多端同步/apps/Demo"] = listOf(RemoteEntry(PRIVATE_DATA_DIR, true, 0))
+        val result = RemoteVersionCatalog(cloud, verifyApkExists = true).read("多端同步/apps")
+        assertEquals(setOf("多端同步/apps/Demo"), result.privateDataDirectories)
+        assertTrue(result.versions.isEmpty())
+        assertTrue(result.problems.isEmpty())
+    }
+
     @Test fun customRulePathsAndSingleSoftwareDirectoriesAreSupportedWithoutDuplicates() {
         val cloud = MemoryCloud()
         cloud.listings[directory] = listOf(RemoteEntry("packages", true, 0), RemoteEntry("releases", true, 0))

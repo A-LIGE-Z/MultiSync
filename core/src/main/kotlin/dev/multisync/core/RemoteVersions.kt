@@ -15,6 +15,7 @@ data class RemoteCatalog(
     val problems: List<CatalogProblem>,
     val directoryCount: Int,
     val recordCache: Map<String, CachedReleaseRecord> = emptyMap(),
+    val privateDataDirectories: Set<String> = emptySet(),
 )
 
 /** Only the newest N release records per directory are downloaded; keeps the scan cheap on high-latency links. */
@@ -46,6 +47,7 @@ class RemoteVersionCatalog(
 
         val releasesByDir = arrayOfNulls<List<RemoteEntry>>(directories.size)
         val filesByDir = arrayOfNulls<Set<String>>(directories.size)
+        val privateDataDirs = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         val completed = AtomicInteger(0)
         // Keep empty/failed directories from leaving progress short of the total.
         fun completeDirectory() = synchronized(completed) { progress(completed.incrementAndGet(), directories.size) }
@@ -54,11 +56,12 @@ class RemoteVersionCatalog(
             val releasesPath = remoteChildPath(directory, "releases")
             val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
             releasesByDir[index] = entries
+            val directoryEntries = parentListings[directory] ?: attempt(directory, problems) { cloud.list(directory) }.orEmpty()
+            if (directoryEntries.any { it.isDirectory && it.name == PRIVATE_DATA_DIR }) privateDataDirs.add(directory)
             if (entries.isEmpty()) {
                 completeDirectory()
             } else if (verifyApkExists) {
-                filesByDir[index] = (parentListings[directory] ?: attempt(directory, problems) { cloud.list(directory) }).orEmpty()
-                    .filter { !it.isDirectory }.map { it.name }.toSet()
+                filesByDir[index] = directoryEntries.filter { !it.isDirectory }.map { it.name }.toSet()
             }
         }
 
@@ -77,7 +80,7 @@ class RemoteVersionCatalog(
             versionsByTask[index] = readRecord(directory, entry, problems, filesByDir[directoryIndex], recordCache)
             if (remaining.decrementAndGet(directoryIndex) == 0) completeDirectory()
         }
-        return RemoteCatalog(versionsByTask.filterNotNull().distinct(), problems.toList(), directories.size, recordCache.toMap())
+        return RemoteCatalog(versionsByTask.filterNotNull().distinct(), problems.toList(), directories.size, recordCache.toMap(), privateDataDirs.toSet())
     }
 
     private fun collectDirectories(

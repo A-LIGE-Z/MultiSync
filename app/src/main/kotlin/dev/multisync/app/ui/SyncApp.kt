@@ -560,7 +560,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                                 AppText(rule.name, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
                                 AppText(rule.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
                             }
-                            if (rule.effectiveBackupPrivateData(defaultAppRule)) {
+                            if (rule.effectiveBackupPrivateData(defaultAppRule) || rule.packageName in state.privateDataPackages) {
                                 IconButton(onClick = { openPrivateData(rule) }) {
                                     Icon(Icons.Outlined.Folder, "私有目录文件", Modifier.size(22.dp), tint = MiuixTheme.colorScheme.primary)
                                 }

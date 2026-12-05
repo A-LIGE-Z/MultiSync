@@ -81,6 +81,7 @@ data class RemoteVersionsState(
     val completedDirectories: Int = 0,
     val totalDirectories: Int = 0,
     val checkedAt: Long = 0,
+    val privateDataPackages: Set<String> = emptySet(),
 )
 
 data class ArchivedFilesState(
@@ -500,14 +501,21 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(
                         sourcePaths = roots, loaded = true, comparisons = comparisons, allVersions = cache.versions, checkedAt = cache.savedAt)
                 }
-                val rulePaths = withContext(Dispatchers.IO) { dao.rules().filter { it.kind == "app" }.flatMap {
-                    runCatching { val rule = SyncJson.decodeFromString<AppRule>(it.payload)
-                        val current = appUploadPath(rule, connection.softwareUploadPath)
-                        val extras = (listOf(rule.remotePath) + rule.legacyRemotePaths)
-                            .filter { p -> p.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(p, connection.softwareUploadPath)) }
-                        listOf(current) + extras
-                    }.getOrDefault(emptyList())
-                }.filter(String::isNotBlank).distinct() }
+                val (rulePaths, directoryOwners) = withContext(Dispatchers.IO) {
+                    val owners = linkedMapOf<String, String>()
+                    dao.rules().filter { it.kind == "app" }.forEach { entity ->
+                        runCatching {
+                            val rule = SyncJson.decodeFromString<AppRule>(entity.payload)
+                            val current = appUploadPath(rule, connection.softwareUploadPath)
+                            val extras = (listOf(rule.remotePath) + rule.legacyRemotePaths)
+                                .filter { p -> p.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(p, connection.softwareUploadPath)) }
+                            (listOf(current) + extras).filter(String::isNotBlank).forEach { path ->
+                                owners[runCatching { normalizeRemoteDirectory(path) }.getOrDefault(path)] = rule.packageName
+                            }
+                        }
+                    }
+                    owners.keys.toList() to owners
+                }
                 val fetched = withTimeoutOrNull(70_000) { runInterruptible(Dispatchers.IO) {
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取版本" }
@@ -548,9 +556,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     // Reuse validated records from reachable directories without persisting a partial display snapshot.
                     lastVersionsCache = cache?.copy(records = catalog.recordCache) ?: snapshot
                 }
+                val privateDataPackages = catalog.privateDataDirectories.mapNotNull { directory ->
+                    directoryOwners[runCatching { normalizeRemoteDirectory(directory) }.getOrDefault(directory)]
+                }.toSet()
                 if (generation == versionsGeneration) mutableVersions.value = RemoteVersionsState(sourcePaths = roots,
                     loaded = true, comparisons = comparisons, allVersions = catalog.versions, problems = catalog.problems,
-                    completedDirectories = catalog.directoryCount, totalDirectories = catalog.directoryCount, checkedAt = checkedAt)
+                    completedDirectories = catalog.directoryCount, totalDirectories = catalog.directoryCount, checkedAt = checkedAt,
+                    privateDataPackages = privateDataPackages)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (exception: Exception) {
                 if (generation == versionsGeneration) mutableVersions.value = mutableVersions.value.copy(loading = false,
