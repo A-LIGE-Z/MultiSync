@@ -56,7 +56,7 @@ class RemoteVersionCatalog(
             val releasesPath = remoteChildPath(directory, "releases")
             val entries = attempt(releasesPath, problems) { listRecordEntries(releasesPath) }.orEmpty()
             releasesByDir[index] = entries
-            val directoryEntries = parentListings[directory] ?: attempt(directory, problems) { cloud.list(directory) }.orEmpty()
+            val directoryEntries = parentListings[directory] ?: if (verifyApkExists) attempt(directory, problems) { cloud.list(directory) }.orEmpty() else emptyList()
             if (directoryEntries.any { it.isDirectory && it.name == PRIVATE_DATA_DIR }) privateDataDirs.add(directory)
             if (entries.isEmpty()) {
                 completeDirectory()
