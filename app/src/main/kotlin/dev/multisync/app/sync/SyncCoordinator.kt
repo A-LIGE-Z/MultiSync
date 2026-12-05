@@ -889,9 +889,10 @@ class SyncCoordinator(private val application: SyncApplication) {
             if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
                 log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传", runId = runId, scope = SyncScope.APPS)
             } else {
-                if (!installed.applicationInfo?.splitSourceDirs.isNullOrEmpty()) {
-                    log(rule.name, "跳过发布", "分包应用暂不支持发布，仅检查远端更新", runId = runId, scope = SyncScope.APPS)
-                } else {
+                val splitFiles = installed.applicationInfo?.splitSourceDirs.orEmpty().map(::File).filter { it.isFile }
+                if (splitFiles.isNotEmpty()) {
+                    log(rule.name, "分包发布", "将上传基础包和 ${splitFiles.size} 个分包", runId = runId, scope = SyncScope.APPS)
+                }
                 val originalApk = File(checkNotNull(installed.applicationInfo?.sourceDir))
                 currentFile(SyncScope.APPS, rule.name, exportName, stage = "准备本地副本")
                 val temporary = runInterruptible(Dispatchers.IO) {
@@ -916,7 +917,8 @@ class SyncCoordinator(private val application: SyncApplication) {
                             runCatching { SyncJson.decodeFromString<Release>(bytes.toString(Charsets.UTF_8)) }.getOrNull()
                         } else null
                         if (previous?.let { it.schema == 1 && it.packageName == rule.packageName && it.versionCode == version(installed) &&
-                            it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == apkPath && it.signerDigests == signers(installed) } != true) {
+                            it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == apkPath && it.signerDigests == signers(installed) } != true ||
+                            (splitFiles.isNotEmpty() && previous?.splitPaths.orEmpty().size != splitFiles.size)) {
                             exportLocal(rule, temporary, exportName, hash)
                             runBlocking { log(rule.name, "发布安装包", runId = runId, scope = SyncScope.APPS) }
                             val reusablePaths = listOfNotNull(previous?.takeIf {
@@ -924,6 +926,14 @@ class SyncCoordinator(private val application: SyncApplication) {
                                     it.size == hash.size && isReleaseApkPath(root, it)
                             }?.apkPath) + listOf(legacyNamedApkPath(root, hash.sha256, applicationName), "$root/packages/${hash.sha256}.apk")
                             cloud.publishNamedApk(apkPath, reusablePaths, temporary, hash) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
+                            val splitPaths = splitFiles.map { split ->
+                                check(split.isFile && split.canRead()) { "无法读取分包 ${split.name}" }
+                                val splitPath = "$root/splits/${version(installed)}/${applicationFolderName(applicationName)}_${split.name}"
+                                cloud.uploadVerified(splitPath, split, digest(split)) { stage ->
+                                    runBlocking { log(rule.name, "$stage · ${split.name}", runId = runId, scope = SyncScope.APPS) }
+                                }
+                                splitPath
+                            }
                             val release = Release(
                                 packageName = rule.packageName, label = rule.applicationName.ifBlank { rule.name },
                                 versionCode = version(installed), versionName = installed.versionName ?: "",
@@ -933,6 +943,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                                     .map { it.name }.filter { it.startsWith("lib/") && it.endsWith(".so") }
                                     .map { it.split('/')[1] }.distinct().toList() },
                                 publisherId = deviceId, publisherName = application.settings.state.value.deviceName, publishedAt = System.currentTimeMillis(),
+                                splitPaths = splitPaths,
                             )
                             val encoded = SyncJson.encodeToString(release).toByteArray()
                             cloud.commitVerified(recordPath, encoded)
@@ -959,7 +970,6 @@ class SyncCoordinator(private val application: SyncApplication) {
                 } catch (conflict: RemoteContentConflict) {
                     log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", runId = runId, scope = SyncScope.APPS)
                 } finally { temporary.delete() }
-            }
             }
         }
         setStage(SyncScope.APPS, "检查更新")

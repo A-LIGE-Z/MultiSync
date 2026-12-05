@@ -95,6 +95,7 @@ data class Release(
     val publisherId: String,
     val publisherName: String = "",
     val publishedAt: Long,
+    val splitPaths: List<String> = emptyList(),
 )
 
 data class FileDigest(val sha256: String, val size: Long)
