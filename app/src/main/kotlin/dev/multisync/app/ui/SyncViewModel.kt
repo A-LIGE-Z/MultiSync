@@ -713,6 +713,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             toast("安装包已删除或无法读取"); return@action
         }
         app.coordinator.log("安装分包", "开始", file.name)
+        app.getSharedPreferences("installer", android.content.Context.MODE_PRIVATE).edit().putString("pending_apks", file.absolutePath).apply()
         try {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
