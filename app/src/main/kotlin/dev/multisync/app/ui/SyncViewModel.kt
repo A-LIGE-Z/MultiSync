@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.ContentValues
 import android.os.Build
 import android.os.Environment
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.content.pm.PackageInfo
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -695,6 +697,41 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             val target = prepareInstallUri(Uri.fromFile(file), file.name)
             launchInstaller(target, file.name)
             toast("正在打开安装器…")
+        } catch (e: Exception) { toast("无法打开安装器：${e.message ?: ""}") }
+    }
+
+    fun installApksBundle(path: String) = action {
+        val file = File(path)
+        if (!file.isFile) { toast("安装包已删除"); return@action }
+        try {
+            withContext(Dispatchers.IO) {
+                val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
+                java.util.zip.ZipFile(file).use { zip ->
+                    zip.entries().asSequence().filter { !it.isDirectory && it.name.endsWith(".apk", true) }.forEach { entry ->
+                        val target = File(dir, sanitizeFileName(entry.name.substringAfterLast('/')))
+                        zip.getInputStream(entry).use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                    }
+                }
+                val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", true) }.orEmpty()
+                check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
+                val installer = app.packageManager.packageInstaller
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                val sessionId = installer.createSession(params)
+                installer.openSession(sessionId).use { session ->
+                    apks.forEach { apk ->
+                        session.openWrite(apk.name, 0, apk.length()).use { out ->
+                            apk.inputStream().use { input -> input.copyTo(out) }
+                            session.fsync(out)
+                        }
+                    }
+                    val result = android.content.Intent(app, dev.multisync.app.sync.ApkInstallReceiver::class.java)
+                        .setAction(dev.multisync.app.sync.ApkInstallReceiver.ACTION)
+                    val pending = android.app.PendingIntent.getBroadcast(app, sessionId, result,
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE)
+                    session.commit(pending.intentSender)
+                }
+            }
+            toast("正在打开系统安装器…")
         } catch (e: Exception) { toast("无法打开安装器：${e.message ?: ""}") }
     }
 

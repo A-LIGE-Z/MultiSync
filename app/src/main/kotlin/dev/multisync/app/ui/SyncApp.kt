@@ -709,8 +709,11 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                             if (latest.localApk != null) {
                                 ActionButton("安装", { model.installLocalApk(latest.localApk.path) }, Modifier.weight(1f), compact = true)
                             } else if (latestRemote != null) {
-                                if (!latestDl?.savedPath.isNullOrBlank() && !latestDl.savedPath.endsWith(".apks", true)) {
-                                    ActionButton("安装", { model.installLocalApk(latestDl!!.savedPath) }, Modifier.weight(1f), compact = true)
+                                if (!latestDl?.savedPath.isNullOrBlank()) {
+                                    val saved = latestDl!!.savedPath
+                                    ActionButton(if (saved.endsWith(".apks", true)) "安装 .apks" else "安装",
+                                        { if (saved.endsWith(".apks", true)) model.installApksBundle(saved) else model.installLocalApk(saved) },
+                                        Modifier.weight(1f), compact = true)
                                 } else {
                                     val btnLabel = when {
                                         latestDl?.active == true -> if (latestDl.total > 0) "${(latestDl.done * 100 / latestDl.total)}%" else "下载中"
@@ -999,8 +1002,11 @@ private fun BackupApkVersionDetails(model: SyncViewModel, groupKey: String) {
                                     else -> "下载此版本"
                                 }
                                 ActionButton(btnLabel, { model.downloadArchivedFile(remoteFile) }, Modifier.weight(1f), compact = true, primary = !(dl?.active == true))
-                                if (!dl?.savedPath.isNullOrBlank() && !dl.savedPath.endsWith(".apks", true)) {
-                                    ActionButton("安装", { model.installLocalApk(dl!!.savedPath) }, Modifier.weight(1f), compact = true, primary = false)
+                                if (!dl?.savedPath.isNullOrBlank()) {
+                                    val saved = dl!!.savedPath
+                                    ActionButton(if (saved.endsWith(".apks", true)) "安装 .apks" else "安装",
+                                        { if (saved.endsWith(".apks", true)) model.installApksBundle(saved) else model.installLocalApk(saved) },
+                                        Modifier.weight(1f), compact = true, primary = false)
                                 }
                             }
                         }

@@ -15,6 +15,9 @@
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
+        <receiver android:name=".sync.ApkInstallReceiver" android:exported="false">
+            <intent-filter><action android:name="dev.multisync.app.APK_INSTALL_RESULT" /></intent-filter>
+        </receiver>
         <receiver android:name=".sync.PackageChangeReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.PACKAGE_ADDED" /><action android:name="android.intent.action.PACKAGE_REPLACED" /><data android:scheme="package" /></intent-filter>
         </receiver>
