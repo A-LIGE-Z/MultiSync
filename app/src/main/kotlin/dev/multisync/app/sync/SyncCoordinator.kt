@@ -1000,7 +1000,6 @@ class SyncCoordinator(private val application: SyncApplication) {
                                     .map { it.name }.filter { it.startsWith("lib/") && it.endsWith(".so") }
                                     .map { it.split('/')[1] }.distinct().toList() },
                                 publisherId = deviceId, publisherName = application.settings.state.value.deviceName, publishedAt = System.currentTimeMillis(),
-                                splitPaths = splitPaths,
                             )
                             val encoded = SyncJson.encodeToString(release).toByteArray()
                             cloud.commitVerified(recordPath, encoded)
