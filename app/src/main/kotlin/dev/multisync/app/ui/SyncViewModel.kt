@@ -1583,37 +1583,56 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         appUpdateJob = viewModelScope.launch {
             try {
                 val (installUri, savedLabel) = runInterruptible(Dispatchers.IO) {
-                    val client = OkHttpClient.Builder().build()
-                    val request = Request.Builder().url(target.url).header("User-Agent", "MultiSync").build()
+                    val client = OkHttpClient.Builder()
+                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS).build()
+                    val proxies = settings.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
+                        .map { if (it.endsWith("/")) it else "$it/" }.toList()
+                    val candidates = (proxies.map { it + target.url } + target.url).distinct()
                     val temp = File(app.cacheDir, "update-$ver-${System.currentTimeMillis()}.apk")
                     try {
-                        client.newCall(request).execute().use { response ->
-                            check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
-                            val body = response.body ?: error("下载响应为空")
-                            val totalBytes = body.contentLength().takeIf { it > 0 }
-                            val tracker = TransferTracker(TransferDirection.DOWNLOAD, fileName, totalBytes) { progress ->
-                                mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(
-                                    active = true,
-                                    stage = "下载中",
-                                    network = progress,
-                                )
-                            }
-                            tracker.start()
-                            body.byteStream().use { source ->
-                                temp.outputStream().use { sink ->
-                                    val buf = ByteArray(64 * 1024)
-                                    while (true) {
-                                        checkCancellation()
-                                        val n = source.read(buf)
-                                        if (n < 0) break
-                                        if (n == 0) continue
-                                        sink.write(buf, 0, n)
-                                        tracker.add(n.toLong())
+                        var lastError: Exception? = null
+                        var downloaded = false
+                        candidates.forEachIndexed { index, sourceUrl ->
+                            if (downloaded) return@forEachIndexed
+                            try {
+                                mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(active = true,
+                                    stage = "下载中（源 ${index + 1}/${candidates.size}）", network = null)
+                                val request = Request.Builder().url(sourceUrl).header("User-Agent", "MultiSync").build()
+                                client.newCall(request).execute().use { response ->
+                                    check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
+                                    val body = response.body ?: error("下载响应为空")
+                                    val totalBytes = body.contentLength().takeIf { it > 0 }
+                                    val tracker = TransferTracker(TransferDirection.DOWNLOAD, fileName, totalBytes) { progress ->
+                                        mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(active = true,
+                                            stage = "下载中（源 ${index + 1}/${candidates.size}）", network = progress)
                                     }
+                                    tracker.start()
+                                    body.byteStream().use { source ->
+                                        temp.outputStream().use { sink ->
+                                            val buf = ByteArray(64 * 1024)
+                                            while (true) {
+                                                checkCancellation()
+                                                val n = source.read(buf)
+                                                if (n < 0) break
+                                                if (n == 0) continue
+                                                sink.write(buf, 0, n)
+                                                tracker.add(n.toLong())
+                                            }
+                                        }
+                                    }
+                                    tracker.complete()
                                 }
+                                downloaded = true
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                            catch (error: Exception) {
+                                lastError = error
+                                temp.delete()
+                                mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(active = true,
+                                    stage = "下载源 ${index + 1} 失败，尝试下一个", network = null)
                             }
-                            tracker.complete()
                         }
+                        check(downloaded) { "所有下载源均失败：${lastError?.message ?: "网络不可用"}" }
                         mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(stage = "校验安装包")
                         val current = app.coordinator.packageInfo(app.packageName)
                         val downloaded = app.coordinator.archiveInfo(temp) ?: error("更新安装包无效或已损坏")
@@ -1713,26 +1732,36 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchLatestRelease(): ReleaseInfo? {
-        val client = OkHttpClient.Builder().build()
-        val request = Request.Builder().url("https://api.github.com/repos/A-LIGE-Z/MultiSync/releases/latest")
-            .header("Accept", "application/vnd.github+json").header("User-Agent", "MultiSync").build()
-        client.newCall(request).execute().use { response ->
-            if (response.code == 404) return null
-            check(response.isSuccessful) { "GitHub 返回 HTTP ${response.code}" }
-            val body = response.body?.string() ?: return null
-            val obj = org.json.JSONObject(body)
-            val tag = obj.optString("tag_name")
-            if (tag.isBlank()) return null
-            var apkUrl: String? = null
-            var apkName: String? = null
-            val assets = obj.optJSONArray("assets")
-            if (assets != null) for (i in 0 until assets.length()) {
-                val asset = assets.getJSONObject(i)
-                val n = asset.optString("name")
-                if (n.endsWith(".apk", ignoreCase = true)) { apkUrl = asset.optString("browser_download_url"); apkName = n; break }
-            }
-            return ReleaseInfo(tag, apkUrl, apkName)
+        val client = OkHttpClient.Builder().connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+        val apiUrl = "https://api.github.com/repos/A-LIGE-Z/MultiSync/releases/latest"
+        val proxies = app.settings.state.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
+            .map { if (it.endsWith("/")) it else "$it/" }.toList()
+        var lastError: Exception? = null
+        for (url in (listOf(apiUrl) + proxies.map { it + apiUrl }).distinct()) {
+            try {
+                val request = Request.Builder().url(url)
+                    .header("Accept", "application/vnd.github+json").header("User-Agent", "MultiSync").build()
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 404) return null
+                    if (!response.isSuccessful) error("GitHub 返回 HTTP ${response.code}")
+                    val body = response.body?.string() ?: return null
+                    val obj = org.json.JSONObject(body)
+                    val tag = obj.optString("tag_name")
+                    if (tag.isBlank()) return null
+                    var apkUrl: String? = null
+                    var apkName: String? = null
+                    val assets = obj.optJSONArray("assets")
+                    if (assets != null) for (i in 0 until assets.length()) {
+                        val asset = assets.getJSONObject(i)
+                        val n = asset.optString("name")
+                        if (n.endsWith(".apk", ignoreCase = true)) { apkUrl = asset.optString("browser_download_url"); apkName = n; break }
+                    }
+                    return ReleaseInfo(tag, apkUrl, apkName)
+                }
+            } catch (error: Exception) { lastError = error }
         }
+        throw lastError ?: IllegalStateException("GitHub 检查更新失败")
     }
 
     fun cancelAppsSync() = cancelScope(SyncScope.APPS, appsTransfer.value, appsQueued)

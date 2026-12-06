@@ -42,11 +42,20 @@ data class Settings(
     val weeklyDays: List<Int> = emptyList(),
     val weeklyHour: Int = 8,
     val weeklyMinute: Int = 0,
+    val updateProxies: String = DEFAULT_UPDATE_PROXIES,
 )
 
 internal class ConnectionSnapshot(val settings: Settings, val password: String, val tunnel: SshTunnelConfig?) {
     override fun toString() = "ConnectionSnapshot([hidden])"
 }
+
+val DEFAULT_UPDATE_PROXIES = listOf(
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://mirror.ghproxy.com/",
+    "https://github.moeyy.xyz/",
+).joinToString("\n")
 
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
@@ -81,6 +90,7 @@ class SettingsStore(context: Context) {
             weeklyDays = (preferences.getString("weekly_days", "") ?: "").split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..7 }.distinct(),
             weeklyHour = preferences.getInt("weekly_hour", 8).coerceIn(0, 23),
             weeklyMinute = preferences.getInt("weekly_minute", 0).coerceIn(0, 59),
+            updateProxies = preferences.getString("update_proxies", DEFAULT_UPDATE_PROXIES) ?: DEFAULT_UPDATE_PROXIES,
         )
     }
 
@@ -109,6 +119,7 @@ class SettingsStore(context: Context) {
             .putString("weekly_days", settings.weeklyDays.joinToString(","))
             .putInt("weekly_hour", settings.weeklyHour)
             .putInt("weekly_minute", settings.weeklyMinute)
+            .putString("update_proxies", settings.updateProxies)
         if (!newPassword.isNullOrEmpty()) {
             editor.putString("password", seal(newPassword))
         }

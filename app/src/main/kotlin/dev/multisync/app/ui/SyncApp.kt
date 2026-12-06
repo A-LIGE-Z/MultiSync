@@ -2538,6 +2538,8 @@ private fun AboutPage(model: SyncViewModel) {
     val context = LocalContext.current
     val appVersion = remember(context) { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty().ifBlank { "?" } }
     val update by model.appUpdate.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    var proxyText by rememberSaveable(settings.updateProxies) { mutableStateOf(settings.updateProxies) }
     PageColumn {
         UiCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -2560,6 +2562,17 @@ private fun AboutPage(model: SyncViewModel) {
                 Column(Modifier.padding(16.dp)) {
                     ActionButton("下载并安装 ${update.latest}", { model.downloadAndInstallUpdate(update) }, Modifier.fillMaxWidth())
                 }
+            }
+        }
+        UiCard {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppText("更新下载代理", size = 14.sp, weight = FontWeight.Medium)
+                AppText("每行一个代理地址，按顺序尝试；全部失败后再直连 GitHub。代理需支持把 GitHub 链接拼在末尾。", size = 11.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+                EditField("代理地址", proxyText, { proxyText = it }, multiline = true)
+                ActionButton("保存代理并检查更新", {
+                    model.savePreferences(settings.copy(updateProxies = proxyText)) { model.checkAppUpdate() }
+                }, Modifier.fillMaxWidth(), compact = true, primary = false)
             }
         }
         UiCard(padding = PaddingValues(0.dp)) {
