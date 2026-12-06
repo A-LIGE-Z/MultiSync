@@ -990,6 +990,7 @@ private fun BackupApkVersionDetails(model: SyncViewModel, groupKey: String) {
                                 Spacer(Modifier.height(4.dp))
                                 AppText(dl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
                             }
+                            dl?.let { FileDownloadProgress(it, locale) }
                             Spacer(Modifier.height(10.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val btnLabel = when {
@@ -1276,6 +1277,17 @@ private fun ActiveDownloadCard(d: ApkDownloadState, locale: java.util.Locale, ca
         }
         Spacer(Modifier.height(8.dp))
         val fraction = if (d.progressTotal > 0) (d.progressDone.toFloat() / d.progressTotal).coerceIn(0f, 1f) else null
+        var lastDone by remember(d.packageName) { mutableStateOf(d.progressDone) }
+        var lastAt by remember(d.packageName) { mutableStateOf(System.currentTimeMillis()) }
+        var speed by remember(d.packageName) { mutableStateOf(0.0) }
+        LaunchedEffect(d.progressDone) {
+            val now = System.currentTimeMillis()
+            val delta = d.progressDone - lastDone
+            val elapsed = now - lastAt
+            if (delta > 0 && elapsed >= 250) speed = delta * 1000.0 / elapsed
+            lastDone = d.progressDone
+            lastAt = now
+        }
         Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
             if (fraction != null) Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
         }
@@ -1284,6 +1296,10 @@ private fun ActiveDownloadCard(d: ApkDownloadState, locale: java.util.Locale, ca
             AppText("${fmtBytes(d.progressDone, locale)} / ${if (d.progressTotal > 0) fmtBytes(d.progressTotal, locale) else "大小未知"}",
                 Modifier.weight(1f), size = 11.sp, maxLines = 2)
             AppText(fraction?.let { "${(it * 100).toInt()}%" } ?: "传输中", size = 11.sp)
+            if (speed > 0) AppText("${fmtBytes(speed.toLong(), locale)}/s", size = 11.sp)
+            if (speed > 0 && d.progressTotal > d.progressDone) {
+                AppText("剩余 ${formatEta((d.progressTotal - d.progressDone) / speed)}", size = 11.sp)
+            }
         }
         Spacer(Modifier.height(8.dp))
         ActionButton("取消下载", cancel, Modifier.fillMaxWidth(), primary = false, compact = true)
@@ -1295,6 +1311,35 @@ private fun transferCategoryLabel(t: TransferRecord, ownPackage: String): String
     t.name.endsWith(".tar.gz", ignoreCase = true) || t.name.contains("私有目录") || t.detail.startsWith("restored:") -> "私有目录"
     t.packageName.isNotBlank() || t.name.endsWith(".apk", ignoreCase = true) -> "软件安装包"
     else -> "备份文件"
+}
+
+@Composable
+private fun FileDownloadProgress(dl: FileDownloadState, locale: java.util.Locale) {
+    if (!dl.active || dl.total <= 0) return
+    val fraction = (dl.done.toFloat() / dl.total).coerceIn(0f, 1f)
+    Spacer(Modifier.height(5.dp))
+    Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
+        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AppText("${fmtBytes(dl.done, locale)} / ${fmtBytes(dl.total, locale)}", Modifier.weight(1f), size = 11.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        AppText("${(fraction * 100).toInt()}%", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        if (dl.bytesPerSecond > 0) {
+            AppText("${fmtBytes(dl.bytesPerSecond.toLong(), locale)}/s", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("剩余 ${formatEta((dl.total - dl.done) / dl.bytesPerSecond)}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        }
+    }
+}
+
+private fun formatEta(seconds: Double): String {
+    val s = seconds.coerceAtLeast(0.0).toInt()
+    return when {
+        s < 60 -> "${s}秒"
+        s < 3600 -> "${s / 60}分${s % 60}秒"
+        else -> "${s / 3600}时${(s % 3600) / 60}分"
+    }
 }
 
 private fun fmtBytes(bytes: Long, locale: java.util.Locale): String {
@@ -1906,6 +1951,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         AppText(SimpleDateFormat("yyyy-MM-dd HH:mm", locale).format(Date(f.record.archivedAt)), size = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
                         if (dl?.status == "下载失败" && dl.error.isNotBlank()) AppText(dl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
+                        dl?.let { FileDownloadProgress(it, locale) }
                     }
                     val label = when {
                         dl?.active == true -> if (dl.total > 0) "${(dl.done * 100 / dl.total)}%" else "下载中"

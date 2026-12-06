@@ -137,6 +137,15 @@ private fun TaskProgressBar(fraction: Float, accent: Boolean) {
     }
 }
 
+private fun formatEta(seconds: Double): String {
+    val s = seconds.coerceAtLeast(0.0).roundToInt()
+    return when {
+        s < 60 -> "${s}秒"
+        s < 3600 -> "${s / 60}分${s % 60}秒"
+        else -> "${s / 3600}时${(s % 3600) / 60}分"
+    }
+}
+
 private fun formatBytes(bytes: Double, locale: Locale): String {
     val units = arrayOf("B", "KB", "MB", "GB")
     var amount = bytes
