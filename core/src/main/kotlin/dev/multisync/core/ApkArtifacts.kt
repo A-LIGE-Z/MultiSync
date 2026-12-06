@@ -12,6 +12,18 @@ fun apkFileName(applicationName: String, versionName: String, versionCode: Long)
 fun namedApkPath(directory: String, applicationName: String, versionName: String, versionCode: Long): String =
     remoteChildPath(directory, apkFileName(applicationName, versionName, versionCode))
 
+fun apkBundleFileName(applicationName: String, versionName: String, versionCode: Long): String =
+    apkFileName(applicationName, versionName, versionCode).removeSuffix(".apk") + ".apks"
+
+fun namedApksPath(directory: String, applicationName: String, versionName: String, versionCode: Long): String =
+    remoteChildPath(directory, apkBundleFileName(applicationName, versionName, versionCode))
+
+fun releaseArtifactName(release: Release): String =
+    if (release.apkPath.endsWith(".apks", ignoreCase = true)) apkBundleFileName(release.label, release.versionName, release.versionCode)
+    else apkFileName(release.label, release.versionName, release.versionCode)
+
+fun isApkBundlePath(path: String): Boolean = path.endsWith(".apks", ignoreCase = true)
+
 fun legacyNamedApkPath(directory: String, sha256: String, applicationName: String): String {
     require(sha256.matches(Regex("[a-f0-9]{64}"))) { "安装包校验值无效" }
     return remoteChildPath(directory, "packages/$sha256/${applicationFolderName(applicationName)}.apk")
@@ -26,8 +38,10 @@ fun resolveReleaseApkPath(directory: String, release: Release): String? {
     val normalizedDir = runCatching { normalizeRemoteDirectory(directory) }.getOrNull() ?: return null
     val expectedRelativePaths = listOf(
         apkFileName(release.label, release.versionName, release.versionCode),
+        apkBundleFileName(release.label, release.versionName, release.versionCode),
         "packages/${release.sha256}/${applicationFolderName(release.label)}.apk",
         "packages/${release.sha256}.apk",
+        "packages/${release.sha256}/${applicationFolderName(release.label)}.apks",
     )
     for (relative in expectedRelativePaths) {
         val exact = remoteChildPath(normalizedDir, relative)

@@ -238,13 +238,13 @@ class SyncCoordinator(private val application: SyncApplication) {
 
     suspend fun downloadApk(record: CatalogRelease, destination: Uri, connection: String): SavedApk = appsMutex.withLock {
         val release = record.release
-        val name = apkFileName(release.label, release.versionName, release.versionCode)
+        val name = releaseArtifactName(release)
         currentFile(SyncScope.APPS, release.label, name, manualDownload = true)
         val saved = AtomicBoolean(false)
         val downloadJob = currentCoroutineContext().job
         val calls = ConcurrentHashMap.newKeySet<Call>()
         var tunnel: SshOpenListTunnel? = null
-        val temporary = File.createTempFile("download-", ".apk", application.cacheDir)
+        val temporary = File.createTempFile("download-", if (isApkBundlePath(release.apkPath)) ".apks" else ".apk", application.cacheDir)
         try {
             coroutineScope {
                 val cancellation = launch {
@@ -270,11 +270,16 @@ class SyncCoordinator(private val application: SyncApplication) {
                         val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
                             tunnel != null || settings.allowHttp, client = client, secureTunnel = tunnel != null)
                         val validate: (File, Release) -> Unit = { apk, expected ->
-                            val info = archiveInfo(apk) ?: error("下载文件不是有效的 APK")
-                            val abis = ZipFile(apk).use { zip -> zip.entries().asSequence().map { it.name }
-                                .filter { it.startsWith("lib/") && it.endsWith(".so") }.map { it.split('/')[1] }.toSet() }
-                            validateDownloadedApk(ApkIdentity(info.packageName, version(info), info.versionName.orEmpty(),
-                                signers(info).toSet(), info.applicationInfo?.minSdkVersion ?: 24, abis), expected)
+                            if (isApkBundlePath(expected.apkPath)) {
+                                val hasBase = java.util.zip.ZipFile(apk).use { zip -> zip.getEntry("base.apk") != null }
+                                check(hasBase) { ".apks 包中缺少 base.apk" }
+                            } else {
+                                val info = archiveInfo(apk) ?: error("下载文件不是有效的 APK")
+                                val abis = ZipFile(apk).use { zip -> zip.entries().asSequence().map { it.name }
+                                    .filter { it.startsWith("lib/") && it.endsWith(".so") }.map { it.split('/')[1] }.toSet() }
+                                validateDownloadedApk(ApkIdentity(info.packageName, version(info), info.versionName.orEmpty(),
+                                    signers(info).toSet(), info.applicationInfo?.minSdkVersion ?: 24, abis), expected)
+                            }
                         }
                         var attempts = 0
                         while (true) try {
@@ -869,6 +874,66 @@ class SyncCoordinator(private val application: SyncApplication) {
         }
     }
 
+    private suspend fun publishSplitBundle(
+        rule: AppRule, cloud: WebDavClient, root: String, installed: android.content.pm.PackageInfo,
+        applicationName: String, splitFiles: List<File>, deviceId: String, runId: Long, stats: RunStats,
+    ) {
+        val versionCode = version(installed)
+        val versionName = installed.versionName.orEmpty()
+        val bundle = File.createTempFile("bundle-", ".apks", application.cacheDir)
+        try {
+            val hash = runInterruptible(Dispatchers.IO) {
+                java.util.zip.ZipOutputStream(bundle.outputStream().buffered()).use { zip ->
+                    fun add(file: File, entryName: String) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(entryName))
+                        file.inputStream().use { it.copyTo(zip) }
+                        zip.closeEntry()
+                    }
+                    add(File(checkNotNull(installed.applicationInfo?.sourceDir)), "base.apk")
+                    splitFiles.forEach { add(it, it.name) }
+                }
+                digest(bundle)
+            }
+            val apkPath = namedApksPath(root, applicationName, versionName, versionCode)
+            currentFile(SyncScope.APPS, rule.name, apkBundleFileName(applicationName, versionName, versionCode), direction = TransferDirection.UPLOAD, category = "软件安装包")
+            val abis = splitFiles.mapNotNull { split ->
+                when {
+                    split.name.contains("arm64_v8a") -> "arm64-v8a"
+                    split.name.contains("armeabi_v7a") -> "armeabi-v7a"
+                    split.name.contains("x86_64") -> "x86_64"
+                    split.name.contains("x86") -> "x86"
+                    else -> null
+                }
+            }.distinct()
+            cloud.uploadVerified(apkPath, bundle, hash) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
+            // Replace the existing base record for this version when present so the app exposes a single .apks release.
+            val releasesDir = "$root/releases"
+            var recordPath = "$releasesDir/$versionCode-${hash.sha256}-$deviceId.json"
+            runCatching {
+                cloud.list(releasesDir).filter { !it.isDirectory && it.name.endsWith(".json") }.forEach { entry ->
+                    val candidate = remoteChildPath(releasesDir, entry.name)
+                    val decoded = runCatching { SyncJson.decodeFromString<Release>(cloud.readBytes(candidate, 256 * 1024).toString(Charsets.UTF_8)) }.getOrNull()
+                    if (decoded?.packageName == rule.packageName && decoded.versionCode == versionCode) recordPath = candidate
+                }
+            }
+            val release = Release(
+                packageName = rule.packageName, label = rule.applicationName.ifBlank { rule.name },
+                versionCode = versionCode, versionName = versionName,
+                signerDigests = signers(installed), apkPath = apkPath, sha256 = hash.sha256, size = hash.size,
+                minSdk = installed.applicationInfo?.minSdkVersion ?: 24, supportedAbis = abis,
+                publisherId = deviceId, publisherName = application.settings.state.value.deviceName,
+                publishedAt = System.currentTimeMillis(),
+            )
+            cloud.commitVerified(recordPath, SyncJson.encodeToString(release).toByteArray())
+            log(rule.name, "已发布 .apks", "${apkBundleFileName(applicationName, versionName, versionCode)} · 基础包 + ${splitFiles.size} 个分包", "success", runId = runId, scope = SyncScope.APPS)
+            stats.softwareUpdated.incrementAndGet()
+            dao.addTransfer(TransferRecord(direction = "upload", name = apkBundleFileName(applicationName, versionName, versionCode),
+                packageName = rule.packageName, versionName = versionName, size = release.size, status = "success", detail = apkPath))
+        } catch (conflict: RemoteContentConflict) {
+            log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", runId = runId, scope = SyncScope.APPS)
+        } finally { bundle.delete() }
+    }
+
     private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, connection: Settings, sources: List<String>, legacyPaths: List<String>, stats: RunStats, runId: Long) {
         val deviceId = connection.deviceId
         validatePackageName(rule.packageName)
@@ -888,21 +953,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         } else syncVersionRecords.remove(target)
         if (rule.publish) {
             val splitFiles = installed.applicationInfo?.splitSourceDirs.orEmpty().map(::File).filter { it.isFile }
-            val splitPaths = runInterruptible(Dispatchers.IO) {
-                splitFiles.map { split ->
-                    check(split.isFile && split.canRead()) { "无法读取分包 ${split.name}" }
-                    val target = "$root/splits/${version(installed)}/${applicationFolderName(applicationName)}_${split.name}"
-                    if (!cloud.exists(target)) {
-                        cloud.uploadVerified(target, split, digest(split)) { stage ->
-                            runBlocking { log(rule.name, "$stage · ${split.name}", runId = runId, scope = SyncScope.APPS) }
-                        }
-                    }
-                    target
-                }
-            }
-            if (splitFiles.isNotEmpty()) {
-                log(rule.name, "分包已上传", "基础包 + ${splitFiles.size} 个分包（${version(installed)}）", runId = runId, scope = SyncScope.APPS)
-            }
+            if (splitFiles.isEmpty()) {
             val remoteMaxVersion = catalog.versions.filter { it.release.packageName == rule.packageName }.maxOfOrNull { it.release.versionCode }
             if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
                 log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传", runId = runId, scope = SyncScope.APPS)
@@ -977,6 +1028,9 @@ class SyncCoordinator(private val application: SyncApplication) {
                     log(rule.name, "跳过上传", conflict.message ?: "远端同名不同内容，已跳过", runId = runId, scope = SyncScope.APPS)
                 } finally { temporary.delete() }
             }
+            } else {
+                publishSplitBundle(rule, cloud, root, installed, applicationName, splitFiles, deviceId, runId, stats)
+            }
         }
         setStage(SyncScope.APPS, "检查更新")
         if (!rule.subscribe) return
@@ -992,6 +1046,10 @@ class SyncCoordinator(private val application: SyncApplication) {
         } ?: return
         val selected = release.release
         check(isReleaseApkPath(release.directory, selected)) { "安装包路径不属于发布目录" }
+        if (isApkBundlePath(selected.apkPath)) {
+            log(rule.name, "发现更新", "版本 ${selected.versionName} 为 .apks 分包存档，暂不支持自动安装", runId = runId, scope = SyncScope.APPS)
+            return
+        }
         if (!rule.autoInstall) { log(rule.name, "发现更新", "版本 ${selected.versionName}，自动安装已关闭", runId = runId, scope = SyncScope.APPS); return }
         val apk = File.createTempFile("install-", ".apk", application.cacheDir)
         try {

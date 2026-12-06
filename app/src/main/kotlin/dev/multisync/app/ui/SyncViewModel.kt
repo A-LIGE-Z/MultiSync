@@ -867,7 +867,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         if (!canStartDownload(record)) return
         pendingApk = record
         pendingApkConnection = apkConnectionKey(settings.value)
-        chooseDestination(apkFileName(record.release.label, record.release.versionName, record.release.versionCode))
+        chooseDestination(releaseArtifactName(record.release))
     }
 
     /**
@@ -878,7 +878,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         if (!canStartDownload(record)) return
         val dir = ManagedStorage.apkDir(app)
         if (dir == null) { chooseApkDownload(record, fallbackPicker); return }
-        val name = apkFileName(record.release.label, record.release.versionName, record.release.versionCode)
+        val name = releaseArtifactName(record.release)
         enqueueApkDownload(record, Uri.fromFile(File(dir, name)), apkConnectionKey(settings.value), name)
     }
 
@@ -888,7 +888,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         pendingApk = null
         pendingApkConnection = ""
         if (uri == null) return
-        enqueueApkDownload(record, uri, connection, apkFileName(record.release.label, record.release.versionName, record.release.versionCode))
+        enqueueApkDownload(record, uri, connection, releaseArtifactName(record.release))
     }
 
     private fun enqueueApkDownload(record: CatalogRelease, uri: Uri, connection: String, name: String) {

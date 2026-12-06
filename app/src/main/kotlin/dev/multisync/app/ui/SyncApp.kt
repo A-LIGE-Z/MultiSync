@@ -709,7 +709,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                             if (latest.localApk != null) {
                                 ActionButton("安装", { model.installLocalApk(latest.localApk.path) }, Modifier.weight(1f), compact = true)
                             } else if (latestRemote != null) {
-                                if (!latestDl?.savedPath.isNullOrBlank()) {
+                                if (!latestDl?.savedPath.isNullOrBlank() && !latestDl.savedPath.endsWith(".apks", true)) {
                                     ActionButton("安装", { model.installLocalApk(latestDl!!.savedPath) }, Modifier.weight(1f), compact = true)
                                 } else {
                                     val btnLabel = when {
@@ -999,7 +999,7 @@ private fun BackupApkVersionDetails(model: SyncViewModel, groupKey: String) {
                                     else -> "下载此版本"
                                 }
                                 ActionButton(btnLabel, { model.downloadArchivedFile(remoteFile) }, Modifier.weight(1f), compact = true, primary = !(dl?.active == true))
-                                if (!dl?.savedPath.isNullOrBlank()) {
+                                if (!dl?.savedPath.isNullOrBlank() && !dl.savedPath.endsWith(".apks", true)) {
                                     ActionButton("安装", { model.installLocalApk(dl!!.savedPath) }, Modifier.weight(1f), compact = true, primary = false)
                                 }
                             }

@@ -41,7 +41,7 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
         val destination = inputData.getString(DESTINATION)?.let(Uri::parse)
         val expectedName = runCatching {
             SyncJson.decodeFromString<CatalogRelease>(inputData.getString(RECORD) ?: error("缺少下载版本信息"))
-        }.getOrNull()?.let { apkFileName(it.release.label, it.release.versionName, it.release.versionCode) }.orEmpty()
+        }.getOrNull()?.let { releaseArtifactName(it.release) }.orEmpty()
         val observer = launch { app.coordinator.transfer.sample(500L).collect { state ->
             if (state.manualDownload && (expectedName.isEmpty() || state.fileName == expectedName)) {
                 try { setForeground(foregroundInfo(state)) }
@@ -65,7 +65,7 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (exception: Exception) {
             recordRef?.let { r -> runCatching { app.database.dao().addTransfer(TransferRecord(direction = "download",
-                name = apkFileName(r.release.label, r.release.versionName, r.release.versionCode), packageName = r.release.packageName,
+                name = releaseArtifactName(r.release), packageName = r.release.packageName,
                 versionName = r.release.versionName, size = r.release.size, status = "failed", detail = exception.message?.take(200).orEmpty())) } }
             Result.failure(workDataOf(ERROR to (exception.message?.take(250) ?: "下载失败，请重新下载")))
         }
@@ -114,7 +114,7 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(if (settings.unmeteredOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build())
                 .addTag(MANUAL_TAG)
                 .addTag(PACKAGE_TAG + record.release.packageName).addTag(SHA_TAG + record.release.sha256)
-                .addTag(NAME_TAG + apkFileName(record.release.label, record.release.versionName, record.release.versionCode)).build()
+                .addTag(NAME_TAG + releaseArtifactName(record.release)).build()
             // One unique work per package: multiple apps can be queued/downloaded concurrently.
             WorkManager.getInstance(context).enqueueUniqueWork("$UNIQUE_WORK:${record.release.packageName}", ExistingWorkPolicy.REPLACE, request)
         }
