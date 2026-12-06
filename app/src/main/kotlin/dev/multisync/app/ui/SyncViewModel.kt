@@ -1592,9 +1592,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val temp = File(app.cacheDir, "update-$ver-${System.currentTimeMillis()}.apk")
                     try {
                         var lastError: Exception? = null
-                        var downloaded = false
+                        var downloadedOk = false
                         candidates.forEachIndexed { index, sourceUrl ->
-                            if (downloaded) return@forEachIndexed
+                            if (downloadedOk) return@forEachIndexed
                             try {
                                 mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(active = true,
                                     stage = "下载中（源 ${index + 1}/${candidates.size}）", network = null)
@@ -1623,7 +1623,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                     tracker.complete()
                                 }
-                                downloaded = true
+                                downloadedOk = true
                             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                             catch (error: Exception) {
                                 lastError = error
@@ -1632,7 +1632,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                     stage = "下载源 ${index + 1} 失败，尝试下一个", network = null)
                             }
                         }
-                        check(downloaded) { "所有下载源均失败：${lastError?.message ?: "网络不可用"}" }
+                        check(downloadedOk) { "所有下载源均失败：${lastError?.message ?: "网络不可用"}" }
                         mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(stage = "校验安装包")
                         val current = app.coordinator.packageInfo(app.packageName)
                         val downloaded = app.coordinator.archiveInfo(temp) ?: error("更新安装包无效或已损坏")
