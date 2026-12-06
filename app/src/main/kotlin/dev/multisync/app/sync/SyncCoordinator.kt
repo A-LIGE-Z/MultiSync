@@ -434,6 +434,8 @@ class SyncCoordinator(private val application: SyncApplication) {
                                     listOf(path),
                                     (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank),
                                     stats, runId)
+                            } else if (!resolvedRule.effectiveBackupPrivateData(defaultRule)) {
+                                log(rule.name, "跳过检查", "未开启「发布本机版本」或「订阅远端更新」", runId = runId, scope = SyncScope.APPS)
                             }
                             if (resolvedRule.effectiveBackupPrivateData(defaultRule)) {
                                 syncPrivateData(resolvedRule, cloud, settings.deviceId, settings.deviceName, stats, runId)
