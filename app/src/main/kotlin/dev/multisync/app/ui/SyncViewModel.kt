@@ -701,8 +701,14 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun installApksBundle(path: String) = action {
-        val file = File(path)
-        if (!file.isFile) { toast("安装包已删除"); return@action }
+        val uri = runCatching { Uri.parse(path) }.getOrNull()
+        val file = when {
+            uri?.scheme == "content" -> File(app.cacheDir, "bundle-${System.currentTimeMillis()}.apks").also { target ->
+                runCatching { app.contentResolver.openInputStream(uri) }.getOrNull()?.use { input -> target.outputStream().use { input.copyTo(it) } }
+            }
+            else -> uri?.path?.let(::File) ?: File(path)
+        }
+        if (file == null || !file.isFile) { toast("安装包已删除或无法读取"); return@action }
         try {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
