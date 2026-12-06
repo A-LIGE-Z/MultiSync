@@ -136,7 +136,7 @@ fun SyncApp(model: SyncViewModel) {
     fun selectApplication(selected: InstalledApp) {
         appPayload = SyncJson.encodeToString(apps.firstOrNull { it.packageName == selected.packageName } ?: AppRule(
             UUID.randomUUID().toString(), selected.label, selected.packageName, remoteChildPath(settings.softwareUploadPath, applicationFolderName(selected.label)),
-            publish = !selected.isSplit, subscribe = selected.isSplit, followUploadPath = true, applicationName = selected.label,
+            publish = true, subscribe = false, followUploadPath = true, applicationName = selected.label,
         ))
         detail = "app"
     }
@@ -2091,7 +2091,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
     LaunchedEffect(initial.id) { rootOk = withContext(Dispatchers.IO) { model.rootAvailable() } }
     val privateDataValue: Boolean? = if (privateDataTouched || privateData != defaultPrivateData) privateData else null
-    EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish && !split,
+    EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish,
         subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
         backupPrivateData = privateDataValue, privateDataIntervalMinutes = privateIntervalMinutes(intervalText, intervalUnit)), close) }) {
         UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
@@ -2112,7 +2112,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
         }
         SectionLabel("同步方式")
         UiCard(padding = PaddingValues(0.dp)) {
-            ToggleRow("发布本机版本", publish && !split, { publish = it }, enabled = !split)
+            ToggleRow("发布本机版本", publish, { publish = it })
             GroupDivider()
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
@@ -2148,7 +2148,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
                     size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
             }
         }
-        if (split) AppText("分包应用可订阅兼容的通用安装包。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        if (split) AppText("分包应用会同时上传基础包与全部分包（存档用，暂不支持直接安装）。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow(if (advanced) "收起更多选项" else "更多选项", "名称、导出目录与本地清理", onClick = { advanced = !advanced })
             if (advanced) {
