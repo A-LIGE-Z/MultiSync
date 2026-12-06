@@ -708,7 +708,11 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             }
             else -> uri?.path?.let(::File) ?: File(path)
         }
-        if (file == null || !file.isFile) { toast("安装包已删除或无法读取"); return@action }
+        if (file == null || !file.isFile) {
+            app.coordinator.log("安装分包", "失败", "安装包已删除或无法读取：$path", level = "error")
+            toast("安装包已删除或无法读取"); return@action
+        }
+        app.coordinator.log("安装分包", "开始", file.name)
         try {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
@@ -721,7 +725,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", true) }.orEmpty()
                 check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
                 val installer = app.packageManager.packageInstaller
-                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                val targetPackage = runCatching { app.packageManager.getPackageArchiveInfo(apks.first().absolutePath, 0)?.packageName }.getOrNull()
+                val installed = targetPackage?.let { runCatching { app.packageManager.getPackageInfo(it, 0) }.getOrNull() } != null
+                val params = PackageInstaller.SessionParams(
+                    if (installed) PackageInstaller.SessionParams.MODE_INHERIT_EXISTING else PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 if (Build.VERSION.SDK_INT >= 31) {
                     params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
                     params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
@@ -744,8 +751,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     session.commit(pending.intentSender)
                 }
             }
+            app.coordinator.log("安装分包", "已提交", "已提交给系统安装器，等待确认")
             toast("正在打开系统安装器…")
         } catch (e: Exception) {
+            app.coordinator.log("安装分包", "失败", "${e.javaClass.simpleName}: ${e.message ?: ""}", level = "error")
             val fallback = runCatching {
                 File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").takeIf { false }
             }.getOrNull()

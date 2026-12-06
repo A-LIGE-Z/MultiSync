@@ -7,6 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import dev.multisync.app.SyncApplication
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /** Surfaces the result of a PackageInstaller multi-APK (.apks) session. */
 class ApkInstallReceiver : BroadcastReceiver() {
@@ -15,6 +19,16 @@ class ApkInstallReceiver : BroadcastReceiver() {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
         val ok = status == PackageInstaller.STATUS_SUCCESS
+        val pending = goAsync()
+        val application = context.applicationContext as? SyncApplication
+        if (application != null) CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                application.coordinator.log("安装分包", if (ok) "成功" else "失败",
+                    if (ok) ".apks 已安装" else "$status: ${message.ifBlank { "系统安装器返回失败" }}",
+                    level = if (ok) "success" else "error")
+            }
+            pending.finish()
+        } else pending.finish()
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(CHANNEL, "安装结果", NotificationManager.IMPORTANCE_DEFAULT))
         val notification = android.app.Notification.Builder(context, CHANNEL)
