@@ -67,6 +67,7 @@ import dev.multisync.core.BackupRule
 import dev.multisync.core.CatalogRelease
 import dev.multisync.core.InstalledApp
 import dev.multisync.core.PRIVATE_DATA_DIR
+import dev.multisync.core.RemotePrivateDataBackup
 import dev.multisync.core.TransferDirection
 import dev.multisync.core.TransferPhase
 import dev.multisync.core.TransferProgress
