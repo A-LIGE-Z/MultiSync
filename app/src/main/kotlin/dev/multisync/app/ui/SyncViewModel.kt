@@ -1569,6 +1569,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             detail.startsWith("/") -> Uri.fromFile(File(detail))
             else -> runCatching { Uri.parse(detail) }.getOrNull()
         }
+        if (record.name.endsWith(".apks", ignoreCase = true) || detail.endsWith(".apks", ignoreCase = true)) {
+            installApksBundle(if (detail.startsWith("/")) detail else parsedUri?.toString() ?: detail)
+            return@action
+        }
         if (!record.name.endsWith(".apk", ignoreCase = true) && !detail.endsWith(".apk", ignoreCase = true)) {
             if (record.name.endsWith(".tar.gz", ignoreCase = true) && localFile == null && parsedUri?.scheme != "content") {
                 mutableRecordsMessage.value = "私有目录归档已恢复：${record.name}"
