@@ -722,6 +722,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
                 val installer = app.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                    params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
+                }
+                runCatching {
+                    app.packageManager.getPackageArchiveInfo(apks.first().absolutePath, 0)?.packageName
+                }.getOrNull()?.let { params.setAppPackageName(it) }
                 val sessionId = installer.createSession(params)
                 installer.openSession(sessionId).use { session ->
                     apks.forEach { apk ->
@@ -738,7 +745,18 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             toast("正在打开系统安装器…")
-        } catch (e: Exception) { toast("无法打开安装器：${e.message ?: ""}") }
+        } catch (e: Exception) {
+            val fallback = runCatching {
+                File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").takeIf { false }
+            }.getOrNull()
+            val cached = app.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("apks-install-") }
+                ?.flatMap { it.listFiles().orEmpty().asList() }
+                ?.firstOrNull { it.name.equals("base.apk", true) } ?: fallback
+            if (cached != null && cached.isFile) {
+                runCatching { launchInstaller(prepareInstallUri(Uri.fromFile(cached), cached.name), cached.name) }
+                toast("分包安装会话失败，已打开系统安装器（${e.message ?: "错误"}）")
+            } else toast("无法打开安装器：${e.message ?: ""}")
+        }
     }
 
     fun downloadSelectedApks(records: List<CatalogRelease>) {

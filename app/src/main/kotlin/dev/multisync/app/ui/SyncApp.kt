@@ -47,6 +47,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.sp
@@ -147,20 +149,19 @@ fun SyncApp(model: SyncViewModel) {
     LaunchedEffect(message) { if (message.isNotBlank()) { delay(7000); model.dismissMessage() } }
     BackHandler(enabled = detail.isNotEmpty()) { closeDetail() }
     val updatePrompt by model.updatePrompt.collectAsStateWithLifecycle()
+    var updateDialog by remember { mutableStateOf<AppUpdateState?>(null) }
     LaunchedEffect(Unit) { model.checkUpdateOnLaunch() }
-    LaunchedEffect(updatePrompt) {
-        val prompt = updatePrompt ?: return@LaunchedEffect
-        val current = runCatching { appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName }.getOrNull().orEmpty()
-        android.app.AlertDialog.Builder(appContext)
-            .setTitle("发现新版本 ${prompt.latest}")
-            .setMessage("GitHub 上有新版本${if (current.isNotBlank()) "（当前 $current）" else ""}。是否立即更新？忽略本次后，等更高的新版本再提示。")
-            .setPositiveButton("立即更新") { _, _ -> model.dismissUpdatePrompt(); model.downloadAndInstallUpdate(prompt) }
-            .setNegativeButton("忽略本次更新") { _, _ -> model.ignoreUpdate(prompt.latest) }
-            .setCancelable(false)
-            .show()
-    }
+    LaunchedEffect(updatePrompt) { updateDialog = updatePrompt }
     MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
+            updateDialog?.let { prompt ->
+                val current = remember(prompt.latest) { runCatching { appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName }.getOrNull().orEmpty() }
+                MiuixConfirmDialog(show = true, title = "发现新版本 ${prompt.latest}",
+                    message = "GitHub 上有新版本${if (current.isNotBlank()) "（当前 $current）" else ""}。是否立即更新？忽略本次后，等更高的新版本再提示。",
+                    confirmText = "立即更新",
+                    onConfirm = { updateDialog = null; model.dismissUpdatePrompt(); model.downloadAndInstallUpdate(prompt) },
+                    onDismiss = { updateDialog = null; model.ignoreUpdate(prompt.latest) })
+            }
             val wide = maxWidth >= 840.dp
             val title = when (detail) {
                 "picker" -> "选择应用"
@@ -1073,6 +1074,14 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
     val recordTab = recordsTab
     var showCompleted by rememberSaveable { mutableStateOf(true) }
     var selectedRecordIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var pendingDeleteDownloads by remember { mutableStateOf<List<TransferRecord>?>(null) }
+    pendingDeleteDownloads?.let { batch ->
+        MiuixConfirmDialog(show = true, title = "删除下载记录和本地文件",
+            message = "将删除选中的 ${batch.size} 条下载记录，并同时删除对应的本地已下载文件（若仍存在）。此操作不可撤销，确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deleteDownloadRecords(batch, deleteLocalFiles = true); selectedRecordIds = emptySet(); pendingDeleteDownloads = null },
+            onDismiss = { pendingDeleteDownloads = null })
+    }
     val currentRecords = if (recordTab == "download") downloadRecords else uploadRecords
     val validSelectedIds = remember(selectedRecordIds, currentRecords) {
         val available = currentRecords.map { it.id }.toSet()
@@ -1191,17 +1200,7 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
                                     model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
                                     selectedRecordIds = emptySet()
                                 }, Modifier.weight(1f).height(40.dp), compact = true, primary = false)
-                                ActionButton("删除记录和文件", {
-                                    android.app.AlertDialog.Builder(context)
-                                        .setTitle("删除下载记录和本地文件")
-                                        .setMessage("将删除选中的 ${chosen.size} 条下载记录，并同时删除对应的本地已下载文件（若仍存在）。此操作不可撤销，确定继续？")
-                                        .setPositiveButton("确定删除") { _, _ ->
-                                            model.deleteDownloadRecords(chosen, deleteLocalFiles = true)
-                                            selectedRecordIds = emptySet()
-                                        }
-                                        .setNegativeButton("取消", null)
-                                        .show()
-                                }, Modifier.weight(1f).height(40.dp), compact = true)
+                                ActionButton("删除记录和文件", { pendingDeleteDownloads = chosen }, Modifier.weight(1f).height(40.dp), compact = true)
                             }
                         } else {
                             ActionButton("删除选中记录（保留远端文件）", {
@@ -1474,6 +1473,14 @@ private fun DeployGuidePage() {
 
 @Composable
 private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
+    var pendingRestore by remember { mutableStateOf<Pair<AppRule, RemotePrivateDataBackup>?>(null) }
+    pendingRestore?.let { (targetRule, targetBackup) ->
+        MiuixConfirmDialog(show = true, title = "恢复 ${targetRule.name} 私有目录",
+            message = "将下载并校验 ${targetBackup.record.archiveName}，停止本机应用后覆盖其全部私有目录（${targetBackup.record.sections.joinToString("/")}），并修正权限与 SELinux。确定继续？",
+            confirmText = "下载并恢复",
+            onConfirm = { model.restorePrivateData(targetRule, targetBackup); pendingRestore = null },
+            onDismiss = { pendingRestore = null })
+    }
     val observedState by model.privateData.collectAsStateWithLifecycle()
     val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
@@ -1555,12 +1562,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                             val downgradeWarn = if (localApp != null && rec.versionCode > localApp.versionCode)
                                 "\n\n⚠️ 警告：该备份来自更高版本（${versionLabel(rec.versionName, rec.versionCode)}），而本机当前版本较低（${versionLabel(localApp.versionName, localApp.versionCode)}），直接恢复可能导致应用闪退，建议先下载安装最新 APK 再恢复。"
                             else ""
-                            android.app.AlertDialog.Builder(context)
-                                .setTitle("恢复 ${rule.name} 私有目录")
-                                .setMessage("将下载并校验 ${rec.archiveName}，停止本机应用后覆盖其全部私有目录（${rec.sections.joinToString("/")}），并修正权限与 SELinux。$downgradeWarn\n\n确定继续？")
-                                .setPositiveButton("下载并恢复") { _, _ -> model.restorePrivateData(rule, backup) }
-                                .setNegativeButton("取消", null)
-                                .show()
+                            pendingRestore = rule to backup
                         },
                         Modifier.fillMaxWidth(),
                         compact = true,
@@ -2575,6 +2577,23 @@ private fun AboutPage(model: SyncViewModel) {
         }
         UiCard(padding = PaddingValues(0.dp)) { MenuRow("开源许可", "Miuix、Kotlin、AndroidX、OkHttp", onClick = { licenses = !licenses }) }
         if (licenses) UiCard { AppText(remember(resources) { resources.openRawResource(R.raw.open_source_licenses).bufferedReader().use { it.readText() } }, size = 11.sp) }
+    }
+}
+
+@Composable
+private fun MiuixConfirmDialog(show: Boolean, title: String, message: String, confirmText: String,
+                               onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    if (!show) return
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxWidth(0.92f).clip(RoundedCornerShape(22.dp)).background(MiuixTheme.colorScheme.surface)
+            .padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            AppText(title, size = 17.sp, weight = FontWeight.SemiBold, maxLines = 2)
+            AppText(message, size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 10)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ActionButton("取消", onDismiss, Modifier.weight(1f), compact = true, primary = false)
+                ActionButton(confirmText, onConfirm, Modifier.weight(1f), compact = true)
+            }
+        }
     }
 }
 
