@@ -91,6 +91,15 @@ object RootShell {
     fun run(command: String, timeoutSeconds: Long = 120, maxOutputChars: Int = 8192): Result =
         execute(command, timeoutSeconds, maxOutputChars)
 
+    fun installMultiple(apks: List<File>) {
+        check(apks.isNotEmpty() && apks.all { it.isFile }) { "安装文件不存在" }
+        val command = "pm install-multiple -r --user 0 " + apks.joinToString(" ") { shellQuote(it.canonicalPath) }
+        val result = execute(command, 300)
+        check(result.code == 0 && result.output.lineSequence().any { it.trim() == "Success" }) {
+            "安装失败：${result.output.ifBlank { "Root 未授权或安装器返回错误" }}"
+        }
+    }
+
     fun install(apk: File) {
         check(apk.isFile) { "安装文件不存在" }
         val result = execute("pm install -r --user 0 ${shellQuote(apk.canonicalPath)}", 180)
