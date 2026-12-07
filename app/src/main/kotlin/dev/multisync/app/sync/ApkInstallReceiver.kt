@@ -19,17 +19,8 @@ class ApkInstallReceiver : BroadcastReceiver() {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
         val ok = status == PackageInstaller.STATUS_SUCCESS
-        if (!ok) {
-            val path = context.getSharedPreferences("installer", Context.MODE_PRIVATE).getString("pending_apks", null)
-            if (!path.isNullOrBlank()) {
-                runCatching {
-                    val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".fileprovider", java.io.File(path))
-                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
-                }
-            }
-        }
+        // Direct ACTION_VIEW on .apks only installs the base APK and fails with MISSING_SPLIT on most ROMs,
+        // so the session path or root install-multiple must handle split installs.
         val pending = goAsync()
         val application = context.applicationContext as? SyncApplication
         if (application != null) CoroutineScope(Dispatchers.IO).launch {
