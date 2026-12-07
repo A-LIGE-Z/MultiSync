@@ -93,7 +93,13 @@ object RootShell {
 
     fun installMultiple(apks: List<File>) {
         check(apks.isNotEmpty() && apks.all { it.isFile }) { "安装文件不存在" }
-        val command = "pm install-multiple -r --user 0 " + apks.joinToString(" ") { shellQuote(it.canonicalPath) }
+        val dir = "/data/local/tmp/multisync-install-${System.currentTimeMillis()}"
+        val ordered = apks.sortedBy { if (it.name.equals("base.apk", ignoreCase = true)) 0 else 1 }
+        val copies = ordered.joinToString(" && ") { "cp ${shellQuote(it.canonicalPath)} ${shellQuote("$dir/${it.name}")}" }
+        val targets = ordered.joinToString(" ") { shellQuote("$dir/${it.name}") }
+        // PackageManager runs as system and cannot read app-private cache; stage into /data/local/tmp first.
+        val command = "rm -rf ${shellQuote(dir)}; mkdir -p ${shellQuote(dir)}; $copies; chmod 644 ${shellQuote("$dir")}/*.apk; " +
+            "pm install-multiple -r --user 0 $targets; rc=\$?; rm -rf ${shellQuote(dir)}; exit \$rc"
         val result = execute(command, 300)
         check(result.code == 0 && result.output.lineSequence().any { it.trim() == "Success" }) {
             "安装失败：${result.output.ifBlank { "Root 未授权或安装器返回错误" }}"
