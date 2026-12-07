@@ -356,7 +356,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         val credentials = application.settings.connectionSnapshot()
         val settings = credentials.settings
         val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
-        try {
+        return try {
             val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
                 tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
             records.forEach { record ->
