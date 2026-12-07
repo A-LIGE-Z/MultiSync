@@ -12,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
@@ -1572,7 +1573,11 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                 }, onTap = {
                     if (selectedPrivateKeys.isNotEmpty()) { val key = privateKey(backup); selectedPrivateKeys = if (key in selectedPrivateKeys) selectedPrivateKeys - key else selectedPrivateKeys + key }
                 }) }) {
-                UiCard(padding = PaddingValues(14.dp)) {
+                UiCard(modifier = if (privateKey(backup) in selectedPrivateKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, RoundedCornerShape(18.dp)) else Modifier, padding = PaddingValues(14.dp)) {
+                    if (privateKey(backup) in selectedPrivateKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                        AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
                     AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
                     Spacer(Modifier.height(6.dp))
                     AppText("$deviceLabel · ${fmtBytes(rec.size, locale)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)

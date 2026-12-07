@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,6 +12,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -215,7 +217,11 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                     val record = indexed.value
                     val release = record.release
                     Box(Modifier.pointerInput(record) { detectTapGestures(onLongPress = { toggleSelection(record) }, onTap = { if (selectedKeys.isNotEmpty()) toggleSelection(record) }) }) {
-                    UiCard {
+                    UiCard(modifier = if (recordKey(record) in selectedKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) else Modifier) {
+                        if (recordKey(record) in selectedKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                            AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                        }
                         AppText(versionLabel(release.versionName, release.versionCode), weight = FontWeight.SemiBold, maxLines = 2)
                         Spacer(Modifier.height(10.dp))
                         VersionValue("发布时间", formatTime(release.publishedAt, locale))
@@ -270,7 +276,11 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                         val record = indexed.value
                         val release = record.release
                         Box(Modifier.pointerInput(record) { detectTapGestures(onLongPress = { toggleSelection(record) }, onTap = { if (selectedKeys.isNotEmpty()) toggleSelection(record) }) }) {
-                        UiCard {
+                        UiCard(modifier = if (recordKey(record) in selectedKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) else Modifier) {
+                            if (recordKey(record) in selectedKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                                AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                            }
                             AppText(versionLabel(release.versionName, release.versionCode), weight = FontWeight.SemiBold, maxLines = 2)
                             Spacer(Modifier.height(6.dp))
                             val compatibility = compatibilityMessage(release, comparison)
