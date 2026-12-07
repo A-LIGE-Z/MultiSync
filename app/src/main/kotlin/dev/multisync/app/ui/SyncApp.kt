@@ -1591,13 +1591,13 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton("删除", { pendingDeletePrivate = listOf(backup) }, Modifier.weight(1f), compact = true, primary = false)
                         ActionButton(
                             if (state.busy) "处理中…" else "下载并恢复",
                             { pendingRestore = rule to backup },
                             Modifier.weight(1f), compact = true,
                             enabled = !state.busy && !state.stale && localApp != null,
                         )
-                        ActionButton("删除", { pendingDeletePrivate = listOf(backup) }, Modifier.weight(1f), compact = true, primary = false)
                     }
                 }
                 }
