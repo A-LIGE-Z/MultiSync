@@ -792,6 +792,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             val count = withContext(Dispatchers.IO) {
                 app.coordinator.deleteRemoteReleases(records) { message -> mutableRemoteDeleteMessage.value = message }
             }
+            // Drop the deleted releases locally first so the details page updates immediately.
+            val removed = records.toSet()
+            val remaining = mutableVersions.value.allVersions.filterNot { it in removed }
+            val comparisons = if (mutableApps.value.isEmpty()) mutableVersions.value.comparisons
+                else withContext(Dispatchers.IO) { buildComparisons(mutableApps.value, remaining) }
+            mutableVersions.value = mutableVersions.value.copy(allVersions = remaining, comparisons = comparisons,
+                checkedAt = System.currentTimeMillis())
             mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
             loadRemoteVersions(force = true, silent = true)
             toast("已删除远端文件 $count 个")
