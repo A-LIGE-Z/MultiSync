@@ -767,16 +767,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             toast(if (RootShell.check()) "已通过 Root 安装完成" else "正在打开系统安装器…")
         } catch (e: Exception) {
             app.coordinator.log("安装分包", "失败", "${e.javaClass.simpleName}: ${e.message ?: ""}", level = "error")
-            val fallback = runCatching {
-                File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").takeIf { false }
-            }.getOrNull()
-            val cached = app.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("apks-install-") }
-                ?.flatMap { it.listFiles().orEmpty().asList() }
-                ?.firstOrNull { it.name.equals("base.apk", true) } ?: fallback
-            if (cached != null && cached.isFile) {
-                runCatching { launchInstaller(prepareInstallUri(Uri.fromFile(cached), cached.name), cached.name) }
-                toast("分包安装会话失败，已打开系统安装器（${e.message ?: "错误"}）")
-            } else toast("无法打开安装器：${e.message ?: ""}")
+            toast("无法打开安装器：${e.message ?: "未知错误"}")
         }
     }
 
