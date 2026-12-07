@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
@@ -39,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -1482,6 +1484,16 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             onConfirm = { model.restorePrivateData(targetRule, targetBackup); pendingRestore = null },
             onDismiss = { pendingRestore = null })
     }
+    var selectedPrivateKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeletePrivate by remember { mutableStateOf<List<RemotePrivateDataBackup>?>(null) }
+    fun privateKey(backup: RemotePrivateDataBackup) = backup.record.archivePath + "|" + backup.record.sha256
+    pendingDeletePrivate?.let { targets ->
+        MiuixConfirmDialog(show = true, title = "删除远端私有目录备份",
+            message = "将永久删除选中的 ${targets.size} 个私有目录备份文件及对应记录，此操作不可撤销。确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deletePrivateDataBackups(rule, targets); selectedPrivateKeys = emptySet(); pendingDeletePrivate = null },
+            onDismiss = { pendingDeletePrivate = null })
+    }
     val observedState by model.privateData.collectAsStateWithLifecycle()
     val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
@@ -1540,10 +1552,26 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             item { UiCard { AppText("远端暂无此软件的私有目录备份文件。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
         }
         if (state.backups.isNotEmpty()) {
+            if (selectedPrivateKeys.isNotEmpty()) item {
+                UiCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("已选 ${selectedPrivateKeys.size} 个备份", Modifier.weight(1f), weight = FontWeight.Medium)
+                        ActionButton("取消", { selectedPrivateKeys = emptySet() }, compact = true, primary = false)
+                        ActionButton("删除远端", {
+                            pendingDeletePrivate = state.backups.filter { privateKey(it) in selectedPrivateKeys }
+                        }, compact = true)
+                    }
+                }
+            }
             item { SectionLabel("远端私有目录文件（${state.backups.size}）") }
             items(state.backups, key = { it.record.archivePath + "|" + it.record.sha256 }) { backup ->
                 val rec = backup.record
                 val deviceLabel = rec.deviceName.ifBlank { if (rec.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
+                Box(Modifier.pointerInput(backup) { detectTapGestures(onLongPress = {
+                    val key = privateKey(backup); selectedPrivateKeys = if (key in selectedPrivateKeys) selectedPrivateKeys - key else selectedPrivateKeys + key
+                }, onTap = {
+                    if (selectedPrivateKeys.isNotEmpty()) { val key = privateKey(backup); selectedPrivateKeys = if (key in selectedPrivateKeys) selectedPrivateKeys - key else selectedPrivateKeys + key }
+                }) }) {
                 UiCard(padding = PaddingValues(14.dp)) {
                     AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
                     Spacer(Modifier.height(6.dp))
@@ -1557,18 +1585,16 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                         AppText("包含分区：${rec.sections.joinToString(" / ")}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
                     }
                     Spacer(Modifier.height(10.dp))
-                    ActionButton(
-                        if (state.busy) "处理中…" else "下载并恢复",
-                        {
-                            val downgradeWarn = if (localApp != null && rec.versionCode > localApp.versionCode)
-                                "\n\n⚠️ 警告：该备份来自更高版本（${versionLabel(rec.versionName, rec.versionCode)}），而本机当前版本较低（${versionLabel(localApp.versionName, localApp.versionCode)}），直接恢复可能导致应用闪退，建议先下载安装最新 APK 再恢复。"
-                            else ""
-                            pendingRestore = rule to backup
-                        },
-                        Modifier.fillMaxWidth(),
-                        compact = true,
-                        enabled = !state.busy && !state.stale && localApp != null,
-                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton(
+                            if (state.busy) "处理中…" else "下载并恢复",
+                            { pendingRestore = rule to backup },
+                            Modifier.weight(1f), compact = true,
+                            enabled = !state.busy && !state.stale && localApp != null,
+                        )
+                        ActionButton("删除", { pendingDeletePrivate = listOf(backup) }, Modifier.weight(1f), compact = true, primary = false)
+                    }
+                }
                 }
             }
         }
@@ -2582,7 +2608,7 @@ private fun AboutPage(model: SyncViewModel) {
 }
 
 @Composable
-private fun MiuixConfirmDialog(show: Boolean, title: String, message: String, confirmText: String,
+internal fun MiuixConfirmDialog(show: Boolean, title: String, message: String, confirmText: String,
                                onConfirm: () -> Unit, onDismiss: () -> Unit) {
     if (!show) return
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {

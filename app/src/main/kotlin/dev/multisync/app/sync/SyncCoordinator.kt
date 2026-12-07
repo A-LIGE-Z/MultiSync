@@ -336,6 +336,48 @@ class SyncCoordinator(private val application: SyncApplication) {
         }
     }
 
+    suspend fun deleteRemoteFiles(paths: List<String>): Int = runInterruptible(Dispatchers.IO) {
+        if (paths.isEmpty()) return@runInterruptible 0
+        val credentials = application.settings.connectionSnapshot()
+        val settings = credentials.settings
+        check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再操作远端文件" }
+        val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
+        try {
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
+                tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
+            paths.distinct().count { path -> runCatching { cloud.delete(path) }.getOrDefault(false) }
+        } finally { tunnel?.close() }
+    }
+
+    suspend fun deleteRemoteReleases(records: List<CatalogRelease>): Int {
+        if (records.isEmpty()) return 0
+        val paths = mutableListOf<String>()
+        // Resolve matching record files first, then remove artifacts through the normal connection.
+        val credentials = application.settings.connectionSnapshot()
+        val settings = credentials.settings
+        val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
+        try {
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
+                tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
+            records.forEach { record ->
+                val dir = normalizeRemoteDirectory(record.directory)
+                val releasesDir = "$dir/releases"
+                runCatching { cloud.list(releasesDir) }.getOrDefault(emptyList()).forEach { entry ->
+                    if (!entry.isDirectory && entry.name.endsWith(".json", true)) {
+                        val candidate = remoteChildPath(releasesDir, entry.name)
+                        val decoded = runCatching {
+                            SyncJson.decodeFromString<Release>(cloud.readBytes(candidate, 256 * 1024).toString(Charsets.UTF_8))
+                        }.getOrNull()
+                        if (decoded?.packageName == record.release.packageName && decoded.versionCode == record.release.versionCode &&
+                            decoded.sha256 == record.release.sha256) paths.add(candidate)
+                    }
+                }
+                paths.add(resolveReleaseApkPath(dir, record.release) ?: record.release.apkPath)
+            }
+            paths.distinct().count { path -> runCatching { cloud.delete(path) }.getOrDefault(false) }
+        } finally { tunnel?.close() }
+    }
+
     private fun openDestinationOutput(uri: Uri): java.io.OutputStream =
         if (uri.scheme == "file") {
             val file = File(requireNotNull(uri.path) { "保存路径无效" })

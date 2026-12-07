@@ -780,6 +780,27 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteRemoteReleases(records: List<CatalogRelease>) = action {
+        if (records.isEmpty()) { toast("没有选中的版本"); return@action }
+        try {
+            val count = withContext(Dispatchers.IO) { app.coordinator.deleteRemoteReleases(records) }
+            toast("已删除远端文件 $count 个")
+            loadRemoteVersions(force = true, silent = true)
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+    }
+
+    fun deletePrivateDataBackups(rule: AppRule, backups: List<RemotePrivateDataBackup>) = action {
+        if (backups.isEmpty()) { toast("没有选中的备份"); return@action }
+        try {
+            val paths = backups.flatMap { backup ->
+                listOf(backup.record.archivePath, dev.multisync.core.privateDataRecordPath(backup.directory, backup.record.archiveName))
+            }
+            val count = withContext(Dispatchers.IO) { app.coordinator.deleteRemoteFiles(paths) }
+            toast("已删除远端备份文件 $count 个")
+            loadPrivateDataBackups(rule)
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+    }
+
     fun downloadSelectedApks(records: List<CatalogRelease>) {
         records.forEach { requestApkDownload(it) { } }
     }

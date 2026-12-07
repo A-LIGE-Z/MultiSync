@@ -15,6 +15,7 @@ interface CloudGateway {
     fun open(path: String): InputStream
     fun list(path: String): List<RemoteEntry>
     fun copyFile(source: String, destination: String): Boolean = false
+    fun delete(path: String): Boolean = false
 }
 
 fun digest(stream: InputStream): FileDigest = copyAndDigest(stream)
