@@ -336,7 +336,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         }
     }
 
-    suspend fun deleteRemoteFiles(paths: List<String>): Int = runInterruptible(Dispatchers.IO) {
+    suspend fun deleteRemoteFiles(paths: List<String>, onProgress: (String) -> Unit = {}): Int = runInterruptible(Dispatchers.IO) {
         if (paths.isEmpty()) return@runInterruptible 0
         val credentials = application.settings.connectionSnapshot()
         val settings = credentials.settings
@@ -345,11 +345,16 @@ class SyncCoordinator(private val application: SyncApplication) {
         try {
             val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
                 tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
-            paths.distinct().count { path -> runCatching { cloud.delete(path) }.getOrDefault(false) }
+            var removed = 0
+            paths.distinct().forEach { path ->
+                onProgress("正在删除 ${path.substringAfterLast('/')}")
+                if (runCatching { cloud.delete(path) }.getOrDefault(false)) removed++
+            }
+            removed
         } finally { tunnel?.close() }
     }
 
-    suspend fun deleteRemoteReleases(records: List<CatalogRelease>): Int {
+    suspend fun deleteRemoteReleases(records: List<CatalogRelease>, onProgress: (String) -> Unit = {}): Int {
         if (records.isEmpty()) return 0
         val paths = mutableListOf<String>()
         // Resolve matching record files first, then remove artifacts through the normal connection.
@@ -374,7 +379,12 @@ class SyncCoordinator(private val application: SyncApplication) {
                 }
                 paths.add(resolveReleaseApkPath(dir, record.release) ?: record.release.apkPath)
             }
-            paths.distinct().count { path -> runCatching { cloud.delete(path) }.getOrDefault(false) }
+            var removed = 0
+            paths.distinct().forEach { path ->
+                onProgress("正在删除 ${path.substringAfterLast('/')}")
+                if (runCatching { cloud.delete(path) }.getOrDefault(false)) removed++
+            }
+            removed
         } finally { tunnel?.close() }
     }
 

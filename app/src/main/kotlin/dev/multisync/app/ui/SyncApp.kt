@@ -1496,6 +1496,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             onDismiss = { pendingDeletePrivate = null })
     }
     val observedState by model.privateData.collectAsStateWithLifecycle()
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
@@ -1538,6 +1539,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             appsTransfer.category in setOf("应用数据备份", "应用数据恢复")) {
             item { TransferCard(appsTransfer, cancel = appsTransfer.cancellationAction(model::cancelAppsSync)) }
         }
+        if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
         if (state.error.isNotBlank()) {
             item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
         }

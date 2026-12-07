@@ -138,6 +138,7 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
     val locale = LocalConfiguration.current.locales[0]
     val state by model.remoteVersions.collectAsStateWithLifecycle()
     val downloads by model.apkDownloads.collectAsStateWithLifecycle()
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val dl = downloads[packageName]
     val downloading = dl?.active == true
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"), model::startApkDownload)
@@ -185,6 +186,7 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                     }
                 }
             }
+            if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
             if (dl != null && (dl.active || dl.error.isNotBlank())) item {
                 UiCard {
                     AppText(dl.status, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2)

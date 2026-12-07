@@ -341,6 +341,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableAppUpdateTransfer = MutableStateFlow(SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新"))
     val appUpdateTransfer = mutableAppUpdateTransfer.asStateFlow()
     private var appUpdateJob: Job? = null
+    private val mutableRemoteDeleteMessage = MutableStateFlow("")
+    val remoteDeleteMessage = mutableRemoteDeleteMessage.asStateFlow()
     private val mutableRecordsMessage = MutableStateFlow("")
     val recordsMessage = mutableRecordsMessage.asStateFlow()
     fun dismissRecordsMessage() { mutableRecordsMessage.value = "" }
@@ -785,23 +787,34 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRemoteReleases(records: List<CatalogRelease>) = action {
         if (records.isEmpty()) { toast("没有选中的版本"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${records.size} 个远端版本…"
         try {
-            val count = withContext(Dispatchers.IO) { app.coordinator.deleteRemoteReleases(records) }
-            toast("已删除远端文件 $count 个")
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteRemoteReleases(records) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
             loadRemoteVersions(force = true, silent = true)
+            toast("已删除远端文件 $count 个")
         } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
     }
 
     fun deletePrivateDataBackups(rule: AppRule, backups: List<RemotePrivateDataBackup>) = action {
         if (backups.isEmpty()) { toast("没有选中的备份"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${backups.size} 个私有目录备份…"
         try {
             val paths = backups.flatMap { backup ->
                 listOf(backup.record.archivePath, dev.multisync.core.privateDataRecordPath(backup.directory, backup.record.archiveName))
             }
-            val count = withContext(Dispatchers.IO) { app.coordinator.deleteRemoteFiles(paths) }
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteRemoteFiles(paths) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            privateDataSnapshots.remove(PrivateDataQuery(apkConnectionKey(settings.value), rule))
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
+            loadPrivateDataBackups(rule, force = true)
             toast("已删除远端备份文件 $count 个")
-            loadPrivateDataBackups(rule)
         } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
     }
 
     fun downloadSelectedApks(records: List<CatalogRelease>) {
