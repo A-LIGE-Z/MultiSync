@@ -232,8 +232,8 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                         VersionValue("SHA-256", release.sha256)
                         Spacer(Modifier.height(12.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
                             ActionButton("删除", { pendingDelete = listOf(record) }, Modifier.weight(1f), primary = false, compact = true)
+                            ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
                         }
                     }
                     }
@@ -294,8 +294,8 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                             VersionValue("SHA-256", release.sha256)
                             Spacer(Modifier.height(12.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
                                 ActionButton("删除", { pendingDelete = listOf(record) }, Modifier.weight(1f), primary = false, compact = true)
+                                ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
                             }
                         }
                         }
