@@ -96,14 +96,23 @@ object RootShell {
         val dir = "/data/local/tmp/multisync-install-${System.currentTimeMillis()}"
         val ordered = apks.sortedBy { if (it.name.equals("base.apk", ignoreCase = true)) 0 else 1 }
         val copies = ordered.joinToString(" && ") { "cp ${shellQuote(it.canonicalPath)} ${shellQuote("$dir/${it.name}")}" }
-        val targets = ordered.joinToString(" ") { shellQuote("$dir/${it.name}") }
-        // PackageManager runs as system and cannot read app-private cache; stage into /data/local/tmp first.
-        val command = "rm -rf ${shellQuote(dir)}; mkdir -p ${shellQuote(dir)}; $copies; chmod 644 ${shellQuote("$dir")}/*.apk; " +
-            "pm install-multiple -r --user 0 $targets; rc=\$?; rm -rf ${shellQuote(dir)}; exit \$rc"
-        val result = execute(command, 300)
-        check(result.code == 0 && result.output.lineSequence().any { it.trim() == "Success" }) {
-            "安装失败：${result.output.ifBlank { "Root 未授权或安装器返回错误" }}"
-        }
+        val prep = "rm -rf ${shellQuote(dir)}; mkdir -p ${shellQuote(dir)}; $copies; chmod 644 ${shellQuote("$dir")}/*.apk"
+        check(execute(prep, 60).code == 0) { "无法准备安装文件" }
+        val cleanup = "rm -rf ${shellQuote(dir)}"
+        try {
+            val total = ordered.sumOf { it.length() }
+            val create = execute("cmd package install-create -r -S $total --user 0", 120)
+            val sessionId = Regex("\\[(\\d+)]").find(create.output)?.groupValues?.getOrNull(1)
+            check(create.code == 0 && sessionId != null) { "创建安装会话失败：${create.output.ifBlank { "系统不支持" }}" }
+            ordered.forEach { apk ->
+                val write = execute("cmd package install-write -S ${apk.length()} $sessionId ${shellQuote(apk.name)} ${shellQuote("$dir/${apk.name}")}", 180)
+                check(write.code == 0 && write.output.contains("Success", ignoreCase = true)) { "写入分包失败：${write.output.ifBlank { apk.name }}" }
+            }
+            val commit = execute("cmd package install-commit $sessionId", 300)
+            check(commit.code == 0 && commit.output.contains("Success", ignoreCase = true)) {
+                "安装失败：${commit.output.ifBlank { "系统安装器返回错误" }}"
+            }
+        } finally { execute(cleanup, 30) }
     }
 
     fun install(apk: File) {

@@ -725,6 +725,14 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", true) }.orEmpty()
                 check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
+                if (RootShell.check()) {
+                    runCatching { RootShell.installMultiple(apks.sortedBy { if (it.name.equals("base.apk", true)) 0 else 1 }) }
+                        .onSuccess {
+                            app.coordinator.log("安装分包", "成功", ".apks 已通过 Root 安装", level = "success")
+                            return@withContext
+                        }
+                        .onFailure { app.coordinator.log("安装分包", "Root 安装失败", it.message ?: "未知错误", level = "error") }
+                }
                 val installer = app.packageManager.packageInstaller
                 val ops = app.getSystemService(android.app.AppOpsManager::class.java)
                 val opMode = if (Build.VERSION.SDK_INT >= 29) {
@@ -759,7 +767,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             app.coordinator.log("安装分包", "已提交", "已提交给系统安装器，等待确认")
-            toast("正在打开系统安装器…")
+            toast(if (RootShell.check()) "Root 安装失败，正在打开系统安装器…" else "正在打开系统安装器…")
         } catch (e: Exception) {
             app.coordinator.log("安装分包", "失败", "${e.javaClass.simpleName}: ${e.message ?: ""}", level = "error")
             toast("无法打开安装器：${e.message ?: "未知错误"}")
