@@ -731,17 +731,23 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     return@withContext
                 }
                 val installer = app.packageManager.packageInstaller
-                val targetPackage = runCatching { app.packageManager.getPackageArchiveInfo(apks.first().absolutePath, 0)?.packageName }.getOrNull()
-                val installed = targetPackage?.let { runCatching { app.packageManager.getPackageInfo(it, 0) }.getOrNull() } != null
-                val params = PackageInstaller.SessionParams(
-                    if (installed) PackageInstaller.SessionParams.MODE_INHERIT_EXISTING else PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                val ops = app.getSystemService(android.app.AppOpsManager::class.java)
+                val opMode = if (Build.VERSION.SDK_INT >= 29) {
+                    ops.unsafeCheckOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ops.checkOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
+                }
+                if (opMode != android.app.AppOpsManager.MODE_ALLOWED) {
+                    app.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:${app.packageName}")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    throw IllegalStateException("请先允许「安装未知应用」，再返回重试")
+                }
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 if (Build.VERSION.SDK_INT >= 31) {
                     params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
                     params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
                 }
-                runCatching {
-                    app.packageManager.getPackageArchiveInfo(apks.first().absolutePath, 0)?.packageName
-                }.getOrNull()?.let { params.setAppPackageName(it) }
                 val sessionId = installer.createSession(params)
                 installer.openSession(sessionId).use { session ->
                     apks.forEach { apk ->
