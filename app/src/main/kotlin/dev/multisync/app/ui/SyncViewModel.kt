@@ -714,6 +714,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
         app.coordinator.log("安装分包", "开始", file.name)
         app.getSharedPreferences("installer", android.content.Context.MODE_PRIVATE).edit().putString("pending_apks", file.absolutePath).apply()
+        var installedByRoot = false
         try {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
@@ -726,48 +727,53 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", true) }.orEmpty()
                 check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
                 if (RootShell.check()) {
-                    runCatching { RootShell.installMultiple(apks.sortedBy { if (it.name.equals("base.apk", true)) 0 else 1 }) }
-                        .onSuccess {
-                            app.coordinator.log("安装分包", "成功", ".apks 已通过 Root 安装", level = "success")
-                            return@withContext
-                        }
-                        .onFailure { app.coordinator.log("安装分包", "Root 安装失败", it.message ?: "未知错误", level = "error") }
+                    installedByRoot = runCatching {
+                        RootShell.installMultiple(apks.sortedBy { if (it.name.equals("base.apk", true)) 0 else 1 })
+                    }.onFailure {
+                        app.coordinator.log("安装分包", "Root 安装失败", it.message ?: "未知错误", level = "error")
+                    }.isSuccess
+                    if (installedByRoot) app.coordinator.log("安装分包", "成功", ".apks 已通过 Root 安装", level = "success")
                 }
-                val installer = app.packageManager.packageInstaller
-                val ops = app.getSystemService(android.app.AppOpsManager::class.java)
-                val opMode = if (Build.VERSION.SDK_INT >= 29) {
-                    ops.unsafeCheckOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
-                } else {
-                    @Suppress("DEPRECATION")
-                    ops.checkOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
-                }
-                if (opMode != android.app.AppOpsManager.MODE_ALLOWED) {
-                    app.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        android.net.Uri.parse("package:${app.packageName}")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                    throw IllegalStateException("请先允许「安装未知应用」，再返回重试")
-                }
-                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-                if (Build.VERSION.SDK_INT >= 31) {
-                    params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
-                    params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
-                }
-                val sessionId = installer.createSession(params)
-                installer.openSession(sessionId).use { session ->
-                    apks.forEach { apk ->
-                        session.openWrite(apk.name, 0, apk.length()).use { out ->
-                            apk.inputStream().use { input -> input.copyTo(out) }
-                            session.fsync(out)
-                        }
+                if (!installedByRoot) {
+                    val installer = app.packageManager.packageInstaller
+                    val ops = app.getSystemService(android.app.AppOpsManager::class.java)
+                    val opMode = if (Build.VERSION.SDK_INT >= 29) {
+                        ops.unsafeCheckOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        ops.checkOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
                     }
-                    val result = android.content.Intent(app, dev.multisync.app.sync.ApkInstallReceiver::class.java)
-                        .setAction(dev.multisync.app.sync.ApkInstallReceiver.ACTION)
-                    val pending = android.app.PendingIntent.getBroadcast(app, sessionId, result,
-                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE)
-                    session.commit(pending.intentSender)
+                    if (opMode != android.app.AppOpsManager.MODE_ALLOWED) {
+                        app.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:${app.packageName}")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                        throw IllegalStateException("请先允许「安装未知应用」，再返回重试")
+                    }
+                    val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                        params.setInstallReason(android.content.pm.PackageManager.INSTALL_REASON_USER)
+                    }
+                    val sessionId = installer.createSession(params)
+                    installer.openSession(sessionId).use { session ->
+                        apks.forEach { apk ->
+                            session.openWrite(apk.name, 0, apk.length()).use { out ->
+                                apk.inputStream().use { input -> input.copyTo(out) }
+                                session.fsync(out)
+                            }
+                        }
+                        val result = android.content.Intent(app, dev.multisync.app.sync.ApkInstallReceiver::class.java)
+                            .setAction(dev.multisync.app.sync.ApkInstallReceiver.ACTION)
+                        val pending = android.app.PendingIntent.getBroadcast(app, sessionId, result,
+                            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE)
+                        session.commit(pending.intentSender)
+                    }
                 }
             }
-            app.coordinator.log("安装分包", "已提交", "已提交给系统安装器，等待确认")
-            toast(if (RootShell.check()) "Root 安装失败，正在打开系统安装器…" else "正在打开系统安装器…")
+            if (installedByRoot) toast("已通过 Root 安装完成")
+            else {
+                app.coordinator.log("安装分包", "已提交", "已提交给系统安装器，等待确认")
+                toast("正在打开系统安装器…")
+            }
         } catch (e: Exception) {
             app.coordinator.log("安装分包", "失败", "${e.javaClass.simpleName}: ${e.message ?: ""}", level = "error")
             toast("无法打开安装器：${e.message ?: "未知错误"}")
