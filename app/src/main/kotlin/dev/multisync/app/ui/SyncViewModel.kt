@@ -286,6 +286,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutablePrivateData = MutableStateFlow(PrivateDataState())
     val privateData = mutablePrivateData.asStateFlow()
     private var privateDataJob: Job? = null
+    private var privateDataPrefetchJob: Job? = null
     private var privateDataQuery: PrivateDataQuery? = null
     private val privateDataSnapshots = LinkedHashMap<PrivateDataQuery, PrivateDataSnapshot>(16, 0.75f, true)
     @Volatile private var privateDataGeneration = 0L
@@ -472,6 +473,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadRemoteVersions(force: Boolean = false, silent: Boolean = false) {
+        prefetchPrivateDataBackups()
         versionsRequested = true
         val sources = versionSources()
         val connection = settings.value
@@ -582,6 +584,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadArchivedFiles(force: Boolean = false, silent: Boolean = false) {
+        prefetchPrivateDataBackups()
         if (!force && archivedJob?.isActive == true) return
         if (!force && mutableArchived.value.loaded && mutableArchived.value.error.isBlank() &&
             mutableArchived.value.checkedAt > 0 && System.currentTimeMillis() - mutableArchived.value.checkedAt < 120_000) return
@@ -1298,6 +1301,54 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             autoInstall = t.autoInstall, deleteExportAfterVerify = t.deleteExportAfterVerify, enabled = t.enabled, trustedSigners = signers)
         withContext(Dispatchers.IO) { dao.putRule(RuleEntity(rule.id, "app", SyncJson.encodeToString(rule))) }
         notify("已按默认规则添加：$label")
+    }
+
+    /** Refresh private-data listings together with the software/file pull so opening a page is instant. */
+    private fun prefetchPrivateDataBackups() {
+        val connection = settings.value
+        if (connection.baseUrl.isBlank()) return
+        privateDataPrefetchJob?.cancel()
+        privateDataPrefetchJob = viewModelScope.launch {
+            try {
+                val appRules = withContext(Dispatchers.IO) {
+                    dao.rules().filter { it.kind == "app" }.mapNotNull {
+                        runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull()
+                    }.filter { it.enabled }
+                }
+                if (appRules.isEmpty()) return@launch
+                val credentials = app.settings.connectionSnapshot()
+                if (apkConnectionKey(credentials.settings) != apkConnectionKey(connection)) return@launch
+                val tunnel = if (connection.sshEnabled) runCatching {
+                    SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl)
+                }.getOrNull() else null
+                try {
+                    val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                        tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
+                    for (rule in appRules) {
+                        if (apkConnectionKey(settings.value) != apkConnectionKey(connection)) return@launch
+                        val query = PrivateDataQuery(apkConnectionKey(connection), rule)
+                        val existing = privateDataSnapshots[query]
+                        if (existing != null && existing.checkedAt != 0L &&
+                            android.os.SystemClock.elapsedRealtime() - existing.checkedAt < PRIVATE_DATA_FRESH_MILLIS) continue
+                        val result = withTimeoutOrNull(30_000) { runInterruptible(Dispatchers.IO) {
+                            val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
+                                .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                            val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
+                            val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
+                                .filter { it.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(it, connection.softwareUploadPath)) }
+                            val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
+                            RemotePrivateDataCatalog(cloud, parallelism = 2)
+                                .readIncremental(dirs, rule.packageName, existing?.result?.recordCache.orEmpty())
+                        } } ?: continue
+                        if (result.problems.isEmpty() && result.backups.size <= 512) {
+                            privateDataSnapshots[query] = PrivateDataSnapshot(result, android.os.SystemClock.elapsedRealtime())
+                            if (privateDataSnapshots.size > 16) privateDataSnapshots.remove(privateDataSnapshots.keys.first())
+                        }
+                    }
+                } finally { tunnel?.close() }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* A prefetch failure must not affect the visible list. */ }
+        }
     }
 
     fun loadPrivateDataBackups(rule: AppRule, force: Boolean = false) {
