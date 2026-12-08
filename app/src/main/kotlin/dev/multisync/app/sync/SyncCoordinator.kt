@@ -610,8 +610,10 @@ class SyncCoordinator(private val application: SyncApplication) {
                 now - rule.stableSeconds * 1000L
             } else now
             dao.putObservation(Observation(key, size, modified, stableSince))
-            waiting.incrementAndGet()
-            return false
+            if (now - stableSince < rule.stableSeconds * 1000L) {
+                waiting.incrementAndGet()
+                return false
+            }
         } else if (now - observed.stableSince < rule.stableSeconds * 1000) {
             waiting.incrementAndGet()
             return false
