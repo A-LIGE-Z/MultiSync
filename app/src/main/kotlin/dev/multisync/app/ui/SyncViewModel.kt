@@ -832,6 +832,28 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         rules.forEach { uploadLocalApk(it) }
     }
 
+    fun deleteArchivedFiles(files: List<ArchivedFile>) = action {
+        if (files.isEmpty()) { toast("没有选中的文件"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${files.size} 个备份文件…"
+        try {
+            val paths = files.flatMap { file ->
+                val record = file.record
+                listOf(record.objectPath, dev.multisync.core.remoteChildPath(file.directory,
+                    "records/${record.deviceId}/${dev.multisync.core.archiveRecordId(record.deviceId, record.ruleId, record.sourceIdentity, record.originalName, record.sha256)}.json"))
+            }
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteRemoteFiles(paths) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            val removed = files.toSet()
+            mutableArchived.value = mutableArchived.value.copy(files = mutableArchived.value.files.filterNot { it in removed },
+                checkedAt = System.currentTimeMillis())
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
+            loadArchivedFiles(force = true, silent = true)
+            toast("已删除远端备份文件 $count 个")
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
+    }
+
     fun downloadSelectedFiles(files: List<ArchivedFile>) {
         files.forEach { downloadArchivedFile(it) }
     }

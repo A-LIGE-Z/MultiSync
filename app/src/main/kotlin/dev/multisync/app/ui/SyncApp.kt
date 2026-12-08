@@ -1838,7 +1838,16 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     fun folderKey(name: String): String = "DIR::" + name
     fun folderFull(name: String): String = if (folder.isBlank()) name else folder + "/" + name
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeleteFiles by remember { mutableStateOf<List<ArchivedFile>?>(null) }
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val selectionMode = selected.isNotEmpty()
+    pendingDeleteFiles?.let { targets ->
+        MiuixConfirmDialog(show = true, title = "删除远端备份文件",
+            message = "将永久删除选中的 ${targets.size} 个备份文件及对应记录，此操作不可撤销。确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deleteArchivedFiles(targets); selected = emptySet(); pendingDeleteFiles = null },
+            onDismiss = { pendingDeleteFiles = null })
+    }
     fun toggle(k: String) { selected = if (k in selected) selected - k else selected + k }
     BackHandler(enabled = selectionMode) { selected = emptySet() }
     val prefix = if (folder.isBlank()) "" else folder + "/"
@@ -1902,6 +1911,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         ActionButton(if (allSel) "取消全选" else "全选", {
                             selected = if (allSel) emptySet() else allKeys
                         }, compact = true, primary = false)
+                        ActionButton("删除选中", { pendingDeleteFiles = selectedFileList() }, compact = true, primary = false)
                         ActionButton("下载选中(${selected.size})", {
                             val sel = selectedFileList()
                             selected = emptySet(); model.downloadSelectedFiles(sel)
@@ -1925,6 +1935,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                 AppText("⬆ 返回上级", weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary)
             }
         }
+        if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
         if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
         items(subFolders, key = { "folder:" + folder + "/" + it }) { name ->
             val dk = folderKey(name)
@@ -2000,7 +2011,10 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         dl?.status == "已下载" -> "已下载"
                         else -> "下载"
                     }
-                    ActionButton(label, { model.downloadArchivedFile(f) }, compact = true, primary = !(dl?.active == true))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ActionButton("删除", { pendingDeleteFiles = listOf(f) }, compact = true, primary = false)
+                        ActionButton(label, { model.downloadArchivedFile(f) }, compact = true, primary = !(dl?.active == true))
+                    }
                 }
             }
         }
