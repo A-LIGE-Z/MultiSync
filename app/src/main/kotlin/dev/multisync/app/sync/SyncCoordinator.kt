@@ -605,7 +605,11 @@ class SyncCoordinator(private val application: SyncApplication) {
         stats.filesFound.incrementAndGet()
         if (relativeDir.isNotBlank()) stats.foldersFound.add(rule.id + ":" + relativeDir)
         if (observed == null || observed.size != size || observed.modified != modified) {
-            dao.putObservation(Observation(key, size, modified, now))
+            // A file whose own mtime is already older than the stability window is stable on first sight.
+            val stableSince = if (modified > 0 && now - modified >= rule.stableSeconds * 1000L) {
+                now - rule.stableSeconds * 1000L
+            } else now
+            dao.putObservation(Observation(key, size, modified, stableSince))
             waiting.incrementAndGet()
             return false
         } else if (now - observed.stableSince < rule.stableSeconds * 1000) {
