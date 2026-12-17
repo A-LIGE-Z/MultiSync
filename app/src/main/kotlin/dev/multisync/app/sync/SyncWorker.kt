@@ -65,6 +65,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
     private fun foregroundInfo(scope: SyncScope, state: SyncTransferState? = null): ForegroundInfo {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel("sync", "同步任务", NotificationManager.IMPORTANCE_LOW))
+        @Suppress("DEPRECATION")
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(applicationContext, "sync") else Notification.Builder(applicationContext)
         val title = when (scope) {
             SyncScope.APPS -> "软件检查"

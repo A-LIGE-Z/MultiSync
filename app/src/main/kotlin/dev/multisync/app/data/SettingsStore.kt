@@ -60,6 +60,7 @@ val DEFAULT_UPDATE_PROXIES = listOf(
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     private val preferences = context.getSharedPreferences("sync_settings", Context.MODE_PRIVATE)
+    private val runtimeState = context.getSharedPreferences("sync_runtime_state", Context.MODE_PRIVATE)
     private val alias = "multisync_webdav_password"
     private val mutable = MutableStateFlow(load())
     val state = mutable.asStateFlow()
@@ -141,17 +142,28 @@ class SettingsStore(context: Context) {
     }
 
     fun privateDataFingerprint(packageName: String): String? =
-        preferences.getString("private_data_fp_$packageName", null)?.takeIf { it.isNotBlank() }
+        runtimeState.getString("private_data_fp_$packageName", null)?.takeIf { it.isNotBlank() }
+            ?: preferences.getString("private_data_fp_$packageName", null)?.takeIf { it.isNotBlank() }
 
-    fun privateDataLastBackup(packageName: String): Long = preferences.getLong("private_data_last_$packageName", 0L)
+    fun privateDataLastBackup(packageName: String): Long =
+        if (runtimeState.contains("private_data_last_$packageName")) runtimeState.getLong("private_data_last_$packageName", 0L)
+        else preferences.getLong("private_data_last_$packageName", 0L)
 
     @Synchronized fun savePrivateDataLastBackup(packageName: String, timeMillis: Long) {
-        preferences.edit().putLong("private_data_last_$packageName", timeMillis).apply()
+        runtimeState.edit().putLong("private_data_last_$packageName", timeMillis).apply()
     }
 
     @Synchronized fun savePrivateDataFingerprint(packageName: String, fingerprint: String) {
         if (fingerprint.isBlank()) return
-        preferences.edit().putString("private_data_fp_$packageName", fingerprint).apply()
+        runtimeState.edit().putString("private_data_fp_$packageName", fingerprint).apply()
+    }
+
+    fun observedAppVersion(packageName: String): Long? =
+        if (runtimeState.contains("observed_ver_$packageName")) runtimeState.getLong("observed_ver_$packageName", -1L).takeIf { it >= 0L } else null
+
+    @Synchronized fun saveObservedAppVersion(packageName: String, versionCode: Long) {
+        if (versionCode < 0L) return
+        runtimeState.edit().putLong("observed_ver_$packageName", versionCode).apply()
     }
 
     fun password(): String {

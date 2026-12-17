@@ -147,8 +147,8 @@ class WebDavClient(
                     attempts++
                     continue
                 }
-            } else if (code in 200..299 || code == 207) {
-                // brief, uniform spacing between successful calls to avoid burst rate limits
+            } else if ((code in 200..299 || code == 207) && linkKind == LinkKind.PUBLIC) {
+                // brief, uniform spacing between successful calls on public links to avoid CDN burst rate limits
                 try { Thread.sleep(150) } catch (interrupted: InterruptedException) { Thread.currentThread().interrupt(); throw InterruptedIOException("任务已取消") }
             }
             return response

@@ -12,7 +12,7 @@ object RootShell {
 
     private val outputExecutor = Executors.newCachedThreadPool()
     @Volatile private var cachedMode: MountMode? = null
-    data class Result(val code: Int, val output: String)
+    data class Result(val code: Int, val output: String, val truncated: Boolean = false)
 
     private fun buildCommand(mode: MountMode, command: String): List<String> = when (mode) {
         MountMode.MOUNT_MASTER_LONG -> listOf("su", "--mount-master", "-c", command)
@@ -21,20 +21,30 @@ object RootShell {
         MountMode.DIRECT -> listOf("su", "-c", command)
     }
 
-    private fun executeRaw(args: List<String>, timeoutSeconds: Long, maxOutputChars: Int = 8192): Result {
+    private fun executeRaw(
+        args: List<String>,
+        timeoutSeconds: Long,
+        maxOutputChars: Int = 8192,
+        failOnTruncate: Boolean = false,
+    ): Result {
         val process = ProcessBuilder(args).redirectErrorStream(true).start()
-        val output = outputExecutor.submit<String> {
+        val output = outputExecutor.submit<Pair<String, Boolean>> {
             process.inputStream.bufferedReader().use { reader ->
                 val result = StringBuilder()
                 val buffer = CharArray(4096)
+                var truncated = false
                 while (true) {
                     val count = reader.read(buffer)
                     if (count < 0) break
                     if (result.length < maxOutputChars) {
-                        result.append(buffer, 0, count.coerceAtMost(maxOutputChars - result.length))
+                        val take = count.coerceAtMost(maxOutputChars - result.length)
+                        result.append(buffer, 0, take)
+                        if (take < count) truncated = true
+                    } else {
+                        truncated = true
                     }
                 }
-                result.toString()
+                result.toString() to truncated
             }
         }
         try {
@@ -44,7 +54,9 @@ object RootShell {
                 check(System.nanoTime() < deadline) { "Root 操作超时" }
                 Thread.sleep(50)
             }
-            return Result(process.exitValue(), output.get(5, TimeUnit.SECONDS).trim())
+            val (text, truncated) = output.get(5, TimeUnit.SECONDS)
+            if (failOnTruncate && truncated) error("Root 命令输出超出安全校验上限，已中止操作")
+            return Result(process.exitValue(), text.trim(), truncated)
         } finally {
             if (!hasExited(process)) {
                 if (Build.VERSION.SDK_INT >= 26) process.destroyForcibly() else process.destroy()
@@ -78,8 +90,12 @@ object RootShell {
         return firstRootMode?.also { cachedMode = it } ?: MountMode.DIRECT
     }
 
-    private fun execute(command: String, timeoutSeconds: Long, maxOutputChars: Int = 8192): Result =
-        executeRaw(buildCommand(resolveMode(), command), timeoutSeconds, maxOutputChars)
+    private fun execute(
+        command: String,
+        timeoutSeconds: Long,
+        maxOutputChars: Int = 8192,
+        failOnTruncate: Boolean = false,
+    ): Result = executeRaw(buildCommand(resolveMode(), command), timeoutSeconds, maxOutputChars, failOnTruncate)
 
     private fun hasExited(process: Process): Boolean = try { process.exitValue(); true } catch (_: IllegalThreadStateException) { false }
 
@@ -88,8 +104,12 @@ object RootShell {
         return execute("id -u", 30).let { it.code == 0 && it.output.trim() == "0" }
     }
 
-    fun run(command: String, timeoutSeconds: Long = 120, maxOutputChars: Int = 8192): Result =
-        execute(command, timeoutSeconds, maxOutputChars)
+    fun run(
+        command: String,
+        timeoutSeconds: Long = 120,
+        maxOutputChars: Int = 8192,
+        failOnTruncate: Boolean = false,
+    ): Result = execute(command, timeoutSeconds, maxOutputChars, failOnTruncate)
 
     fun installMultiple(apks: List<File>) {
         check(apks.isNotEmpty() && apks.all { it.isFile }) { "安装文件不存在" }

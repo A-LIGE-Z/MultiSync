@@ -17,6 +17,19 @@ class ApkInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION) return
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            val confirmIntent = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+            }
+            if (confirmIntent != null) {
+                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(confirmIntent) }
+            }
+            return
+        }
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
         val ok = status == PackageInstaller.STATUS_SUCCESS
         // Direct ACTION_VIEW on .apks only installs the base APK and fails with MISSING_SPLIT on most ROMs,
@@ -33,7 +46,9 @@ class ApkInstallReceiver : BroadcastReceiver() {
         } else pending.finish()
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(CHANNEL, "安装结果", NotificationManager.IMPORTANCE_DEFAULT))
-        val notification = android.app.Notification.Builder(context, CHANNEL)
+        @Suppress("DEPRECATION")
+        val builder = if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(context, CHANNEL) else android.app.Notification.Builder(context)
+        val notification = builder
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(if (ok) "分包安装完成" else "分包安装失败")
             .setContentText(if (ok) ".apks 已安装" else message.ifBlank { "系统安装器返回失败" })

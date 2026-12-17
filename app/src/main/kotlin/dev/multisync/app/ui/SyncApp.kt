@@ -31,7 +31,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.CompareArrows
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.multisync.app.BuildConfig
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -151,7 +157,18 @@ fun SyncApp(model: SyncViewModel) {
     BackHandler(enabled = detail.isNotEmpty()) { closeDetail() }
     val updatePrompt by model.updatePrompt.collectAsStateWithLifecycle()
     var updateDialog by remember { mutableStateOf<AppUpdateState?>(null) }
-    LaunchedEffect(Unit) { model.checkUpdateOnLaunch() }
+    LaunchedEffect(Unit) {
+        model.checkUpdateOnLaunch()
+        model.checkObservedAppVersions()
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) model.checkObservedAppVersions()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(updatePrompt) { updateDialog = updatePrompt }
     MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -315,94 +332,6 @@ private fun EmptyCard(title: String, description: String, icon: ImageVector, act
             }
         }
         if (action != null) { Spacer(Modifier.height(14.dp)); ActionButton(action, onClick, Modifier.fillMaxWidth()) }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun OverviewPage(settings: Settings, appCount: Int, backupCount: Int, logs: List<TaskLog>, status: String,
-    sync: () -> Unit, connect: () -> Unit, addApp: () -> Unit, openBackupRules: () -> Unit, openTaskDetail: (Long) -> Unit,
-    syncing: Boolean, progress: SyncTransferState?, onCancel: () -> Unit) {
-    val locale = LocalConfiguration.current.locales[0]
-    PageColumn {
-        UiCard {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Outlined.Sync, null, Modifier.size(28.dp), tint = MiuixTheme.colorScheme.primary)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    AppText(if (settings.baseUrl.isBlank()) "连接存储，开始同步" else status, weight = FontWeight.SemiBold, maxLines = 2)
-                    AppText(if (settings.baseUrl.isBlank()) "通过 OpenList 管理软件与备份" else scheduleSummary(settings) + "检查", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            if (settings.baseUrl.isBlank()) {
-                ActionButton("连接 OpenList", connect, Modifier.fillMaxWidth())
-            } else if (syncing) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("取消当前任务", onCancel, Modifier.weight(1f), primary = false)
-                    ActionButton("进行中…", {}, Modifier.weight(1f), enabled = false)
-                }
-            } else {
-                ActionButton("立即检查", sync, Modifier.fillMaxWidth())
-            }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            UiCard(Modifier.weight(1f), PaddingValues(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    AppText(appCount.toString(), size = 22.sp, weight = FontWeight.SemiBold)
-                    AppText("软件规则", size = 12.sp)
-                }
-            }
-            UiCard(Modifier.weight(1f), PaddingValues(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    AppText(backupCount.toString(), size = 22.sp, weight = FontWeight.SemiBold)
-                    AppText("文件备份规则", size = 12.sp)
-                }
-            }
-        }
-        SectionLabel("快捷操作")
-        UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("添加软件", "从本机应用列表选择", Icons.Outlined.Apps, addApp)
-            GroupDivider()
-            MenuRow("文件备份规则", "归档软件生成的文件", Icons.Outlined.Folder, openBackupRules)
-        }
-        SectionLabel("最近任务")
-        if (syncing) {
-            val st = progress
-            val frac = st?.network?.fraction ?: st?.let { if (it.fileCount > 0) (it.fileIndex.toFloat() / it.fileCount).coerceIn(0f, 1f) else null }
-            Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AppText(
-                        listOfNotNull(st?.ruleName?.takeIf { it.isNotBlank() }, st?.stage?.takeIf { it.isNotBlank() }).joinToString(" · ").ifBlank { "正在检查…" },
-                        Modifier.weight(1f).basicMarquee(), size = 13.sp, weight = FontWeight.Medium, maxLines = 1)
-                    AppText(frac?.let { "${(it * 100).toInt()}%" } ?: "进行中", size = 12.sp, color = MiuixTheme.colorScheme.primary)
-                }
-                if (st?.fileName?.isNotBlank() == true) AppText(st.fileName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth().height(5.dp).background(MiuixTheme.colorScheme.surfaceContainerHigh)) {
-                    if (frac != null) Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(MiuixTheme.colorScheme.primary))
-                }
-                if ((st?.fileCount ?: 0) > 0) { Spacer(Modifier.height(4.dp)); AppText("文件 ${st!!.fileIndex}/${st.fileCount}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) }
-            }
-        }
-        val summaries = logs.filter { it.stage == "本轮汇总" }.take(10)
-        if (summaries.isEmpty()) {
-            UiCard {
-                AppText(if (logs.isEmpty()) "暂无任务记录" else "暂无汇总，执行一次「立即检查」后显示", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            }
-        } else {
-            summaries.forEachIndexed { index, s ->
-                if (index > 0) Spacer(Modifier.height(10.dp))
-                Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp, onClick = { openTaskDetail(s.runId) }) {
-                    AppText(s.message, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 5)
-                    Spacer(Modifier.height(8.dp))
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        AppText(SimpleDateFormat("MM-dd HH:mm", locale).format(Date(s.time)), Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                        AppText("查看详情 ›", size = 12.sp, color = MiuixTheme.colorScheme.primary)
-                    }
-                }
-            }
-        }
-        AppText("${settings.deviceName} · ${if (settings.unmeteredOnly) "仅 Wi‑Fi 自动同步" else "所有网络自动同步"}", Modifier.padding(start = 4.dp), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
     }
 }
 
@@ -711,8 +640,8 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                             if (latest.localApk != null) {
                                 ActionButton("安装", { model.installLocalApk(latest.localApk.path) }, Modifier.weight(1f), compact = true)
                             } else if (latestRemote != null) {
-                                if (!latestDl?.savedPath.isNullOrBlank()) {
-                                    val saved = latestDl!!.savedPath
+                                val saved = latestDl?.savedPath.orEmpty()
+                                if (saved.isNotBlank()) {
                                     ActionButton(if (saved.endsWith(".apks", true)) "安装 .apks" else "安装",
                                         { if (saved.endsWith(".apks", true)) model.installApksBundle(saved) else model.installLocalApk(saved) },
                                         Modifier.weight(1f), compact = true)
@@ -1004,8 +933,8 @@ private fun BackupApkVersionDetails(model: SyncViewModel, groupKey: String) {
                                     else -> "下载此版本"
                                 }
                                 ActionButton(btnLabel, { model.downloadArchivedFile(remoteFile) }, Modifier.weight(1f), compact = true, primary = !(dl?.active == true))
-                                if (!dl?.savedPath.isNullOrBlank()) {
-                                    val saved = dl!!.savedPath
+                                val saved = dl?.savedPath.orEmpty()
+                                if (saved.isNotBlank()) {
                                     ActionButton(if (saved.endsWith(".apks", true)) "安装 .apks" else "安装",
                                         { if (saved.endsWith(".apks", true)) model.installApksBundle(saved) else model.installLocalApk(saved) },
                                         Modifier.weight(1f), compact = true, primary = false)
@@ -1254,8 +1183,17 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             }
             if (!selectionMode && currentRecords.isNotEmpty()) {
                 item {
+                    var confirmClearAll by remember { mutableStateOf(false) }
                     Spacer(Modifier.height(2.dp))
-                    ActionButton("清空全部传输记录", model::clearTransfers, Modifier.fillMaxWidth(), primary = false, enabled = transfers.isNotEmpty())
+                    ActionButton("清空全部传输记录", { confirmClearAll = true }, Modifier.fillMaxWidth(), primary = false, enabled = transfers.isNotEmpty())
+                    MiuixConfirmDialog(
+                        show = confirmClearAll,
+                        title = "清空全部传输记录",
+                        message = "将清空全部上传和下载历史记录（不会删除任何本地或远端文件）。确定继续？",
+                        confirmText = "确定清空",
+                        onConfirm = { confirmClearAll = false; model.clearTransfers() },
+                        onDismiss = { confirmClearAll = false },
+                    )
                 }
             }
         }
@@ -1399,7 +1337,7 @@ private fun TransferRow(
                 ApplicationIcon(model, t.packageName, t.name.ifBlank { t.packageName }, 32.dp, apkPath = localApkPath)
             } else {
                 val icon = when {
-                    t.name.endsWith(".apk", ignoreCase = true) -> Icons.Outlined.InsertDriveFile
+                    t.name.endsWith(".apk", ignoreCase = true) -> Icons.AutoMirrored.Outlined.InsertDriveFile
                     t.direction == "upload" -> Icons.Outlined.CloudUpload
                     else -> Icons.Outlined.CloudDownload
                 }
@@ -1947,7 +1885,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         val apkPath = dl?.savedPath?.takeIf { it.isNotBlank() } ?: matchedLocal?.path.orEmpty()
                         ApplicationIcon(model, pkg, displayName, 36.dp, apkPath = apkPath)
                     } else {
-                        Icon(Icons.Outlined.InsertDriveFile, null, Modifier.size(24.dp), tint = MiuixTheme.colorScheme.primary)
+                        Icon(Icons.AutoMirrored.Outlined.InsertDriveFile, null, Modifier.size(24.dp), tint = MiuixTheme.colorScheme.primary)
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         AppText(nameOf(rel).ifBlank { "未命名文件" }, weight = FontWeight.Medium, maxLines = 2)
@@ -2342,7 +2280,7 @@ private fun ConnectionEditor(initial: Settings, model: SyncViewModel, close: () 
                 ActionButton("测试上传通道", { model.testUploadTunnel(draft(), password) }, Modifier.fillMaxWidth(), primary = false)
             }
             GroupDivider()
-            MenuRow(if (tunnelHelp) "收起加密通道说明" else "加密通道：用途与获取方式", "为什么用、怎么获取 SSH 通道", Icons.Outlined.HelpOutline) { tunnelHelp = !tunnelHelp }
+            MenuRow(if (tunnelHelp) "收起加密通道说明" else "加密通道：用途与获取方式", "为什么用、怎么获取 SSH 通道", Icons.AutoMirrored.Outlined.HelpOutline) { tunnelHelp = !tunnelHelp }
             if (tunnelHelp) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppText("用途", weight = FontWeight.Medium, size = 13.sp)
@@ -2379,7 +2317,7 @@ private fun ConnectionEditor(initial: Settings, model: SyncViewModel, close: () 
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/termux/termux-app"))) }
             }
             GroupDivider()
-            MenuRow("Termux 无 root 部署 OpenList", "查看部署步骤（本机 127.0.0.1，无需 root）", Icons.Outlined.HelpOutline, openGuide)
+            MenuRow("Termux 无 root 部署 OpenList", "查看部署步骤（本机 127.0.0.1，无需 root）", Icons.AutoMirrored.Outlined.HelpOutline, openGuide)
         }
     }
     if (choosing.isNotEmpty()) RemoteDirectoryPicker(model, draft(), password,
@@ -2572,8 +2510,9 @@ private fun AboutPage(model: SyncViewModel) {
             }
         }
         UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("项目主页", "https://github.com/A-LIGE-Z/MultiSync", Icons.Outlined.Link) {
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/A-LIGE-Z/MultiSync"))) }
+            val repoUrl = "https://github.com/${BuildConfig.GITHUB_REPO}"
+            MenuRow("项目主页", repoUrl, Icons.Outlined.Link) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(repoUrl))) }
             }
         }
         UiCard(padding = PaddingValues(0.dp)) { MenuRow("开源许可", "Miuix、Kotlin、AndroidX、OkHttp", onClick = { licenses = !licenses }) }

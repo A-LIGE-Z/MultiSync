@@ -1,9 +1,14 @@
 package dev.multisync.app
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import androidx.room.Room
 import dev.multisync.app.data.SettingsStore
 import dev.multisync.app.data.SyncDatabase
+import dev.multisync.app.sync.PackageChangeReceiver
 import dev.multisync.app.sync.SyncCoordinator
 import dev.multisync.app.sync.SyncScheduler
 import android.content.pm.ApplicationInfo
@@ -16,8 +21,24 @@ class SyncApplication : Application() {
     val database by lazy { Room.databaseBuilder(this, SyncDatabase::class.java, "multisync.db").addMigrations(SyncDatabase.MIGRATION_1_2, SyncDatabase.MIGRATION_2_3).build() }
     val settings by lazy { SettingsStore(this) }
     val coordinator by lazy { SyncCoordinator(this) }
+    private val packageChangeReceiver = PackageChangeReceiver()
+
     override fun onCreate() {
         super.onCreate()
+        // Android 8+ blocks static implicit PACKAGE_ADDED/REPLACED broadcasts; register dynamically for live process detection.
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addDataScheme("package")
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(packageChangeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(packageChangeReceiver, filter)
+            }
+        }
         // Create the managed Download/MultiSync folder as soon as storage access is available.
         runCatching { dev.multisync.app.data.ManagedStorage.ensure(this) }
         // Development builds can consume a one-use import placed in this app's private cache by adb.

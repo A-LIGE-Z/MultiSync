@@ -110,6 +110,71 @@ fun validateTarEntryPaths(entries: List<String>, allowedRoots: Set<String>) {
     }
 }
 
+/**
+ * Validates verbose `tar -tvf` / `tar -tzvf` entries before extraction under Root.
+ * Rejects special device nodes/FIFOs, path traversal, foreign top-level roots,
+ * absolute symlink/hardlink targets, and relative symlinks escaping [allowedRoots].
+ */
+fun validateTarVerboseEntries(lines: List<String>, allowedRoots: Set<String>) {
+    require(allowedRoots.isNotEmpty()) { "缺少允许的解压目标" }
+    val modeRegex = Regex("^([-dlhbcps])[-rwxstST]{9}\\s+\\S+\\s+\\S+\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}(?::\\d{2})?\\s+(.+)$")
+    val entryPaths = mutableListOf<String>()
+    for (raw in lines) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        val match = modeRegex.matchEntire(line)
+            ?: throw IllegalArgumentException("无法识别归档条目格式：$line")
+        val type = match.groupValues[1][0]
+        require(type in setOf('-', 'd', 'l', 'h')) { "归档包含不允许的特殊文件类型（$type）：$line" }
+        val rest = match.groupValues[2]
+        when (type) {
+            'l' -> {
+                val sep = rest.indexOf(" -> ")
+                require(sep > 0) { "归档符号链接条目格式无效：$line" }
+                val entryPath = rest.substring(0, sep)
+                val target = rest.substring(sep + 4)
+                entryPaths.add(entryPath)
+                validateSymlinkTarget(entryPath, target, allowedRoots)
+            }
+            'h' -> {
+                val sep = rest.indexOf(" link to ")
+                val (entryPath, target) = if (sep > 0) {
+                    rest.substring(0, sep) to rest.substring(sep + 9)
+                } else {
+                    val arrow = rest.indexOf(" -> ")
+                    require(arrow > 0) { "归档硬链接条目格式无效：$line" }
+                    rest.substring(0, arrow) to rest.substring(arrow + 4)
+                }
+                entryPaths.add(entryPath)
+                entryPaths.add(target)
+            }
+            else -> entryPaths.add(rest)
+        }
+    }
+    validateTarEntryPaths(entryPaths, allowedRoots)
+}
+
+private fun validateSymlinkTarget(entryPath: String, target: String, allowedRoots: Set<String>) {
+    require(target.isNotEmpty() && !target.startsWith('/') && !target.contains('\\') && target.none { it.isISOControl() }) {
+        "归档包含不安全的符号链接目标：$entryPath -> $target"
+    }
+    val normalizedEntry = entryPath.trim().removePrefix("./").trimEnd('/')
+    val parentParts = normalizedEntry.split('/').dropLast(1).filter { it.isNotEmpty() }.toMutableList()
+    for (part in target.split('/')) {
+        when (part) {
+            "", "." -> continue
+            ".." -> {
+                require(parentParts.isNotEmpty()) { "归档符号链接越界：$entryPath -> $target" }
+                parentParts.removeAt(parentParts.lastIndex)
+            }
+            else -> parentParts.add(part)
+        }
+    }
+    require(parentParts.isNotEmpty() && parentParts.first() in allowedRoots) {
+        "归档符号链接指向未授权目录：$entryPath -> $target"
+    }
+}
+
 fun CloudGateway.uploadPrivateDataBackup(
     appRemoteDirectory: String,
     archiveFile: File,

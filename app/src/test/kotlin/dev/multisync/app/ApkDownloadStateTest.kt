@@ -1,6 +1,7 @@
 package dev.multisync.app
 
 import androidx.work.Data
+import androidx.work.NetworkType
 import androidx.work.WorkInfo
 import dev.multisync.app.data.Settings
 import dev.multisync.app.sync.ApkDownloadWorker
@@ -33,5 +34,12 @@ class ApkDownloadStateTest {
         assertNotEquals(apkConnectionKey(original), apkConnectionKey(original.copy(baseUrl = "https://other.example/dav/")))
         assertNotEquals(apkConnectionKey(original), apkConnectionKey(original.copy(softwareUploadPath = "other/apps")))
         assertNotEquals(apkConnectionKey(original), apkConnectionKey(original.copy(username = "other")))
+    }
+
+    @Test fun loopbackEndpointsDoNotRequireExternalNetworkForManualDownloads() {
+        assertEquals(NetworkType.NOT_REQUIRED, ApkDownloadWorker.networkType(Settings(baseUrl = "http://127.0.0.1:5244/dav/", deviceName = "phone", unmeteredOnly = true)))
+        assertEquals(NetworkType.NOT_REQUIRED, ApkDownloadWorker.networkType(Settings(baseUrl = "http://localhost:5244/dav/", deviceName = "phone", unmeteredOnly = true)))
+        assertEquals(NetworkType.UNMETERED, ApkDownloadWorker.networkType(Settings(baseUrl = "https://example.com/dav/", deviceName = "phone", unmeteredOnly = true)))
+        assertEquals(NetworkType.CONNECTED, ApkDownloadWorker.networkType(Settings(baseUrl = "https://example.com/dav/", deviceName = "phone", unmeteredOnly = false)))
     }
 }

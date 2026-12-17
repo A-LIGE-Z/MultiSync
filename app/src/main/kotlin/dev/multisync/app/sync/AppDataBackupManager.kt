@@ -67,9 +67,29 @@ object AppDataBackupManager {
         spec.extraExcludes.forEach { add("--exclude=${q(it)}") }
     }.joinToString(" ")
 
-    private fun cleanRestoreCommand(spec: SectionSpec, dst: String): String {
+    private fun moveExistingToRollbackCommand(spec: SectionSpec, dst: String, rollbackDir: String): String {
         val preserved = spec.excludeDirs.joinToString(" ") { "-not -name ${q(it)}" }
-        return "mkdir -p ${q(dst)} && find ${q(dst)} -mindepth 1 -maxdepth 1 $preserved -exec rm -rf {} +"
+        return "mkdir -p ${q(dst)} ${q(rollbackDir)} && " +
+            "find ${q(dst)} -mindepth 1 -maxdepth 1 $preserved -exec mv {} ${q(rollbackDir)}/ +"
+    }
+
+    private fun rollbackRestoreCommand(spec: SectionSpec, dst: String, rollbackDir: String): String {
+        val preserved = spec.excludeDirs.joinToString(" ") { "-not -name ${q(it)}" }
+        return "if [ -d ${q(rollbackDir)} ]; then " +
+            "find ${q(dst)} -mindepth 1 -maxdepth 1 $preserved -exec rm -rf {} + 2>/dev/null || true; " +
+            "find ${q(rollbackDir)} -mindepth 1 -maxdepth 1 -exec mv {} ${q(dst)}/ + 2>/dev/null || true; " +
+            "rm -rf ${q(rollbackDir)} 2>/dev/null || true; fi"
+    }
+
+    private fun estimatePrivateDataBytes(packageName: String): Long {
+        var totalKb = 0L
+        for (spec in sections) {
+            val parentDir = resolveParentDir(spec, packageName, forRestore = false) ?: continue
+            val du = RootShell.run("du -sk ${q("$parentDir/$packageName")} 2>/dev/null | head -n 1", 30)
+            val kb = du.output.trim().substringBefore('\t').substringBefore(' ').toLongOrNull() ?: 0L
+            totalKb += kb
+        }
+        return totalKb * 1024L
     }
 
     /** Returns true if [packageName] currently owns the top resumed/focused activity window. */
@@ -132,7 +152,9 @@ object AppDataBackupManager {
         validatePackageName(packageName)
         require(packageName != context.packageName) { "不支持备份多端同步自身私有目录" }
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
-        check(StatFs(context.cacheDir.path).availableBytes >= 64L * 1024 * 1024) { "本地暂存空间不足，请清理存储后重试" }
+        val estimatedBytes = runCatching { estimatePrivateDataBytes(packageName) }.getOrDefault(0L)
+        val requiredBytes = maxOf(64L * 1024 * 1024, estimatedBytes * 2L + 64L * 1024 * 1024)
+        check(StatFs(context.cacheDir.path).availableBytes >= requiredBytes) { "本地暂存空间不足，请清理存储后重试" }
 
         val stage = File(context.cacheDir, "private-data-pack-${UUID.randomUUID()}").apply { mkdirs() }
         val archiveName = privateDataArchiveName(label.ifBlank { packageName }, formatPrivateDataTimestamp(createdAt))
@@ -196,9 +218,9 @@ object AppDataBackupManager {
             }
 
             onStage("校验归档完整性")
-            val testArchive = RootShell.run("tar -tzf ${q(outFile.absolutePath)}", 120)
+            val testArchive = RootShell.run("tar -tzvf ${q(outFile.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
             check(testArchive.code == 0) { "归档完整性自检失败：${testArchive.output.take(200)}" }
-            validateTarEntryPaths(testArchive.output.lineSequence().toList(), allowedOuterEntries)
+            validateTarVerboseEntries(testArchive.output.lineSequence().toList(), allowedOuterEntries)
 
             PackedPrivateData(outFile, archiveName, manifest, digest(outFile))
         } catch (exception: Exception) {
@@ -225,6 +247,8 @@ object AppDataBackupManager {
         require(expectedPackageName != context.packageName) { "不支持恢复多端同步自身私有目录" }
         require(archiveFile.isFile && archiveFile.length() > 0) { "私有目录归档文件不存在或为空" }
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
+        val requiredRestoreBytes = maxOf(64L * 1024 * 1024, archiveFile.length() * 3L + 64L * 1024 * 1024)
+        check(StatFs(context.cacheDir.path).availableBytes >= requiredRestoreBytes) { "本地存储空间不足，无法安全恢复私有目录" }
 
         val targetUid = runCatching { context.packageManager.getApplicationInfo(expectedPackageName, 0).uid }
             .getOrElse { error("本机未安装 $expectedPackageName，请先安装对应软件再恢复私有目录") }
@@ -234,9 +258,9 @@ object AppDataBackupManager {
         val stage = File(context.cacheDir, "private-data-restore-${UUID.randomUUID()}").apply { mkdirs() }
         try {
             onStage("检查归档结构")
-            val outerList = RootShell.run("tar -tzf ${q(archiveFile.absolutePath)}", 120)
+            val outerList = RootShell.run("tar -tzvf ${q(archiveFile.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
             check(outerList.code == 0) { "无法读取归档内容：${outerList.output.take(200)}" }
-            validateTarEntryPaths(outerList.output.lineSequence().toList(), allowedOuterEntries)
+            validateTarVerboseEntries(outerList.output.lineSequence().toList(), allowedOuterEntries)
 
             onStage("解包归档元数据")
             val extractOuter = RootShell.run(
@@ -267,9 +291,14 @@ object AppDataBackupManager {
                 if (tarExists.output.trim() != "yes") continue
 
                 onStage("校验并恢复 ${spec.key}")
-                val innerList = RootShell.run("tar -tf ${q(sectionTar.absolutePath)}", 120, maxOutputChars = MAX_TAR_LIST_CHARS)
+                val innerList = RootShell.run(
+                    "tar -tvf ${q(sectionTar.absolutePath)}",
+                    120,
+                    maxOutputChars = MAX_TAR_LIST_CHARS,
+                    failOnTruncate = true,
+                )
                 check(innerList.code == 0) { "读取 ${spec.key} 归档条目失败：${innerList.output.take(200)}" }
-                validateTarEntryPaths(innerList.output.lineSequence().toList(), setOf(expectedPackageName))
+                validateTarVerboseEntries(innerList.output.lineSequence().toList(), setOf(expectedPackageName))
 
                 val parentDir = checkNotNull(resolveParentDir(spec, expectedPackageName, forRestore = true)) {
                     "无法定位目标目录 ${spec.key}"
@@ -286,29 +315,38 @@ object AppDataBackupManager {
                         .output.trim().replace("system_data_file", "app_data_file")
                 } else ""
 
-                val clean = RootShell.run(cleanRestoreCommand(spec, dst), 120)
-                check(clean.code == 0) { "清理目标目录 ${spec.key} 失败：${clean.output.take(200)}" }
-
-                val excludes = excludeFlags(spec, expectedPackageName)
-                val extract = RootShell.run("tar -xpf ${q(sectionTar.absolutePath)} $excludes -C ${q(parentDir)}", 300)
-                check(extract.code == 0) { "恢复 ${spec.key} 失败：${extract.output.take(200)}" }
-
-                val gid = existingGid
-                val chown = RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
-                check(chown.code == 0) { "修复 ${spec.key} 属主失败：${chown.output.take(200)}" }
-
-                if (spec.internal && savedContext.isNotBlank() && savedContext != "?") {
-                    val chcon = RootShell.run("chcon -hR ${q(savedContext)} ${q("$dst/")}", 120)
-                    if (chcon.code != 0) RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
-                } else {
-                    RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
+                val rollbackDir = "$parentDir/.multisync_rollback_${expectedPackageName}_${spec.key}_${UUID.randomUUID()}"
+                val backupExisting = RootShell.run(moveExistingToRollbackCommand(spec, dst, rollbackDir), 120)
+                check(backupExisting.code == 0) {
+                    RootShell.run(rollbackRestoreCommand(spec, dst, rollbackDir), 120)
+                    "暂存原目标目录 ${spec.key} 失败：${backupExisting.output.take(200)}"
                 }
+                try {
+                    val excludes = excludeFlags(spec, expectedPackageName)
+                    val extract = RootShell.run("tar -xpf ${q(sectionTar.absolutePath)} $excludes -C ${q(parentDir)}", 300)
+                    check(extract.code == 0) { "恢复 ${spec.key} 失败：${extract.output.take(200)}" }
 
-                // Post-restore ownership verification & retry (handles FUSE / busy-file edge cases).
-                val mismatched = RootShell.run("find ${q("$dst/")} ! -user $targetUid 2>/dev/null | wc -l", 60)
-                    .output.trim().toIntOrNull() ?: 0
-                if (mismatched > 0) {
-                    RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
+                    val gid = existingGid
+                    val chown = RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
+                    check(chown.code == 0) { "修复 ${spec.key} 属主失败：${chown.output.take(200)}" }
+
+                    if (spec.internal && savedContext.isNotBlank() && savedContext != "?") {
+                        val chcon = RootShell.run("chcon -hR ${q(savedContext)} ${q("$dst/")}", 120)
+                        if (chcon.code != 0) RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
+                    } else {
+                        RootShell.run("restorecon -R -F ${q("$dst/")} 2>/dev/null || true", 120)
+                    }
+
+                    // Post-restore ownership verification & retry (handles FUSE / busy-file edge cases).
+                    val mismatched = RootShell.run("find ${q("$dst/")} ! -user $targetUid 2>/dev/null | wc -l", 60)
+                        .output.trim().toIntOrNull() ?: 0
+                    if (mismatched > 0) {
+                        RootShell.run("chown -hR $targetUid:$gid ${q("$dst/")}", 120)
+                    }
+                    RootShell.run("rm -rf ${q(rollbackDir)}", 60)
+                } catch (exception: Exception) {
+                    RootShell.run(rollbackRestoreCommand(spec, dst, rollbackDir), 120)
+                    throw exception
                 }
             }
 

@@ -33,6 +33,16 @@ internal fun apkConnectionKey(settings: Settings): String = MessageDigest.getIns
 ).joinToString("") { "%02x".format(it) }
 
 class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    private suspend fun safeSetForeground(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A progress notification failure must not discard a verified APK.
+        }
+    }
+
     @OptIn(FlowPreview::class)
     override suspend fun doWork(): Result = coroutineScope {
         val app = applicationContext as SyncApplication
@@ -44,15 +54,13 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
         }.getOrNull()?.let { releaseArtifactName(it.release) }.orEmpty()
         val observer = launch { app.coordinator.transfer.sample(500L).collect { state ->
             if (state.manualDownload && (expectedName.isEmpty() || state.fileName == expectedName)) {
-                try { setForeground(foregroundInfo(state)) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { /* A progress notification failure must not discard a verified APK. */ }
+                safeSetForeground(foregroundInfo(state))
                 try { setProgress(workDataOf(PROGRESS_DONE to (state.network?.bytes ?: 0L), PROGRESS_TOTAL to (state.network?.totalBytes ?: 0L))) }
                 catch (_: Exception) { }
             }
         } }
         try {
-            setForeground(foregroundInfo())
+            safeSetForeground(foregroundInfo())
             val record = SyncJson.decodeFromString<CatalogRelease>(inputData.getString(RECORD) ?: error("缺少下载版本信息"))
             recordRef = record
             val dest = checkNotNull(destination) { "缺少保存位置" }
@@ -78,6 +86,7 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
     private fun foregroundInfo(state: SyncTransferState? = null): ForegroundInfo {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel("apk-download", "安装包下载", NotificationManager.IMPORTANCE_LOW))
+        @Suppress("DEPRECATION")
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(applicationContext, "apk-download") else Notification.Builder(applicationContext)
         val notification = builder.setSmallIcon(R.drawable.ic_notification).setContentTitle("安装包下载")
             .setContentText(state?.let { "${it.stage} · ${it.fileName}" } ?: "等待网络或当前同步任务完成")
@@ -106,12 +115,18 @@ class ApkDownloadWorker(context: Context, parameters: WorkerParameters) : Corout
         const val SHA_TAG = "apk-sha:"
         const val NAME_TAG = "apk-name:"
 
+        internal fun networkType(settings: Settings): NetworkType = when {
+            isLoopbackUrl(settings.baseUrl) -> NetworkType.NOT_REQUIRED
+            settings.unmeteredOnly -> NetworkType.UNMETERED
+            else -> NetworkType.CONNECTED
+        }
+
         fun enqueue(context: Context, record: CatalogRelease, destination: Uri, settings: Settings) {
             val payload = SyncJson.encodeToString(record)
             require(payload.toByteArray().size <= 8 * 1024) { "发布信息过大，请检查远端记录" }
             val request = OneTimeWorkRequestBuilder<ApkDownloadWorker>()
                 .setInputData(workDataOf(RECORD to payload, DESTINATION to destination.toString(), CONNECTION to apkConnectionKey(settings)))
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(if (settings.unmeteredOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(networkType(settings)).build())
                 .addTag(MANUAL_TAG)
                 .addTag(PACKAGE_TAG + record.release.packageName).addTag(SHA_TAG + record.release.sha256)
                 .addTag(NAME_TAG + releaseArtifactName(record.release)).build()

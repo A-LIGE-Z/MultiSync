@@ -66,7 +66,7 @@ class OpenListUploaderTest {
         assertEquals(listOf(3, 3, 2), (0..2).map { chunks[it]!!.size })
         assertArrayEquals(file.readBytes(), (0..2).fold(byteArrayOf()) { a, i -> a + chunks[i]!! })
         assertEquals("%2F%E5%A4%87%E4%BB%BD%2Fa%20%2B%23.apk", init!!.getHeader("File-Path"))
-        assertEquals(digest(file).sha256, init!!.getHeader("X-File-Sha256"))
+        assertEquals(digest(file).sha256, init.getHeader("X-File-Sha256"))
         assertTrue(events.any { it.phase == TransferPhase.WAITING && it.storagePercent == 35f })
         assertEquals(TransferPhase.COMPLETE, events.last().phase)
         assertEquals(8L, events.last().bytes)

@@ -11,29 +11,39 @@ android {
         applicationId = providers.gradleProperty("qaApplicationId").getOrElse("dev.multisync.app")
         minSdk = 24
         targetSdk = 37
-        versionCode = 65
-        versionName = "0.1.64"
+        versionCode = 66
+        versionName = "0.1.65"
+        buildConfigField("String", "GITHUB_REPO", "\"A-LIGE-Z/MultiSync\"")
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     testOptions { unitTests.isIncludeAndroidResources = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     packaging { resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/AL2.0", "META-INF/LGPL2.1") }
     signingConfigs {
         val ksPath = System.getenv("MULTISYNC_KEYSTORE") ?: "$rootDir/keystore/release.jks"
+        val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning").map { it.toBoolean() }.getOrElse(false)
         if (file(ksPath).exists()) {
+            val storePass = System.getenv("MULTISYNC_STORE_PASS")?.takeIf { it.isNotBlank() }
+                ?: error("MULTISYNC_STORE_PASS environment variable is required when release keystore is present")
+            val keyAliasValue = System.getenv("MULTISYNC_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "multisync"
+            val keyPass = System.getenv("MULTISYNC_KEY_PASS")?.takeIf { it.isNotBlank() } ?: storePass
             create("release") {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("MULTISYNC_STORE_PASS") ?: "android"
-                keyAlias = System.getenv("MULTISYNC_KEY_ALIAS") ?: "multisync"
-                keyPassword = System.getenv("MULTISYNC_KEY_PASS") ?: (System.getenv("MULTISYNC_STORE_PASS") ?: "android")
+                storePassword = storePass
+                keyAlias = keyAliasValue
+                keyPassword = keyPass
             }
+        } else if (requireReleaseSigning) {
+            error("Release keystore not found at $ksPath while requireReleaseSigning=true")
         }
     }
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
             isShrinkResources = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning").map { it.toBoolean() }.getOrElse(false)
+            signingConfig = signingConfigs.findByName("release")
+                ?: if (requireReleaseSigning) error("Release signingConfig is required") else signingConfigs.getByName("debug")
         }
     }
     lint { checkReleaseBuilds = false; abortOnError = false }

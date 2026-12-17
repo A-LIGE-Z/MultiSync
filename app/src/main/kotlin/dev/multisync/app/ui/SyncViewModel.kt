@@ -27,7 +27,9 @@ import java.util.Date
 import java.util.Locale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.multisync.app.BuildConfig
 import dev.multisync.app.SyncApplication
+import java.util.concurrent.TimeUnit
 import dev.multisync.app.data.RuleEntity
 import dev.multisync.app.data.Settings
 import dev.multisync.app.data.SettingsStore
@@ -340,6 +342,45 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableAppUpdateTransfer = MutableStateFlow(SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新"))
     val appUpdateTransfer = mutableAppUpdateTransfer.asStateFlow()
     private var appUpdateJob: Job? = null
+    private val updateHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.MINUTES)
+            .build()
+    }
+
+    /**
+     * Compensates for Android 8+ blocking static implicit PACKAGE_ADDED/REPLACED broadcasts:
+     * detects installed version increases for enabled publish rules when the app resumes.
+     */
+    fun checkObservedAppVersions() {
+        val currentSettings = settings.value
+        if (currentSettings.baseUrl.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val appRules = runCatching {
+                dao.rules().filter { it.kind == "app" }
+                    .mapNotNull { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
+                    .filter { it.enabled && it.publish }
+            }.getOrDefault(emptyList())
+            var changed = false
+            for (rule in appRules) {
+                val installedCode = runCatching {
+                    app.coordinator.version(app.coordinator.packageInfo(rule.packageName))
+                }.getOrNull() ?: continue
+                val previous = app.settings.observedAppVersion(rule.packageName)
+                if (previous != null && installedCode > previous) {
+                    changed = true
+                }
+                if (previous == null || installedCode != previous) {
+                    app.settings.saveObservedAppVersion(rule.packageName, installedCode)
+                }
+            }
+            if (changed && !appsTransfer.value.active) {
+                SyncScheduler.now(app, currentSettings, SyncScope.APPS)
+            }
+        }
+    }
     private val mutableRecordsMessage = MutableStateFlow("")
     val recordsMessage = mutableRecordsMessage.asStateFlow()
     fun dismissRecordsMessage() { mutableRecordsMessage.value = "" }
@@ -672,6 +713,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 appInfo?.sourceDir = f.absolutePath
                                 appInfo?.publicSourceDir = f.absolutePath
                                 val label = runCatching { appInfo?.loadLabel(pm)?.toString() }.getOrNull().orEmpty().ifBlank { f.name }
+                                @Suppress("DEPRECATION")
                                 val vc = if (Build.VERSION.SDK_INT >= 28) ai.longVersionCode else ai.versionCode.toLong()
                                 out.add(BackupApk(f.absolutePath, ai.packageName, label, ai.versionName.orEmpty(), vc, f.length(), rule.name))
                             }
@@ -702,22 +744,27 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     fun installApksBundle(path: String) = action {
         val uri = runCatching { Uri.parse(path) }.getOrNull()
+        var copiedBundle: File? = null
         val file = when {
             uri?.scheme == "content" -> File(app.cacheDir, "bundle-${System.currentTimeMillis()}.apks").also { target ->
+                copiedBundle = target
                 runCatching { app.contentResolver.openInputStream(uri) }.getOrNull()?.use { input -> target.outputStream().use { input.copyTo(it) } }
             }
             else -> uri?.path?.let(::File) ?: File(path)
         }
         if (file == null || !file.isFile) {
+            copiedBundle?.delete()
             app.coordinator.log("安装分包", "失败", "安装包已删除或无法读取：$path", level = "error")
             toast("安装包已删除或无法读取"); return@action
         }
         app.coordinator.log("安装分包", "开始", file.name)
         app.getSharedPreferences("installer", android.content.Context.MODE_PRIVATE).edit().putString("pending_apks", file.absolutePath).apply()
         var installedByRoot = false
+        var extractDir: File? = null
         try {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "apks-install-${System.currentTimeMillis()}").apply { mkdirs() }
+                extractDir = dir
                 java.util.zip.ZipFile(file).use { zip ->
                     zip.entries().asSequence().filter { !it.isDirectory && it.name.endsWith(".apk", true) }.forEach { entry ->
                         val target = File(dir, sanitizeFileName(entry.name.substringAfterLast('/')))
@@ -736,14 +783,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (!installedByRoot) {
                     val installer = app.packageManager.packageInstaller
-                    val ops = app.getSystemService(android.app.AppOpsManager::class.java)
-                    val opMode = if (Build.VERSION.SDK_INT >= 29) {
-                        ops.unsafeCheckOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        ops.checkOpNoThrow("android:request_install_packages", app.applicationInfo.uid, app.packageName)
-                    }
-                    if (opMode != android.app.AppOpsManager.MODE_ALLOWED) {
+                    if (Build.VERSION.SDK_INT >= 26 && !app.packageManager.canRequestPackageInstalls()) {
                         app.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                             android.net.Uri.parse("package:${app.packageName}")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                         throw IllegalStateException("请先允许「安装未知应用」，再返回重试")
@@ -777,6 +817,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             app.coordinator.log("安装分包", "失败", "${e.javaClass.simpleName}: ${e.message ?: ""}", level = "error")
             toast("无法打开安装器：${e.message ?: "未知错误"}")
+        } finally {
+            extractDir?.deleteRecursively()
+            copiedBundle?.delete()
         }
     }
 
@@ -813,8 +856,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 val saved = runInterruptible(Dispatchers.IO) {
                     val dir = ManagedStorage.filesDir(app) ?: error("请先在「设置 → 文件访问权限」授权")
                     val relPath = rec.relativePath.ifBlank { rec.originalName }
-                    val out = File(dir, relPath.split('/').joinToString("/") { sanitizeFileName(it) })
+                    val out = File(dir, relPath.split('/').joinToString("/") { sanitizeFileName(it) }).canonicalFile
+                    check(out.path.startsWith(dir.canonicalPath + File.separator)) { "目标下载路径越界" }
                     out.parentFile?.mkdirs()
+                    val part = File(out.parentFile, "${out.name}.${UUID.randomUUID()}.part")
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取" }
                     val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
@@ -845,7 +890,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                         val md = java.security.MessageDigest.getInstance("SHA-256")
                         var count = 0L
                         input.use { ins ->
-                            out.outputStream().use { output ->
+                            part.outputStream().use { output ->
                                 val buffer = ByteArray(128 * 1024)
                                 while (true) {
                                     checkCancellation()
@@ -858,8 +903,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         val sha = md.digest().joinToString("") { "%02x".format(it) }
                         check(count == rec.size && sha == rec.sha256) { "文件校验失败" }
+                        if (out.exists()) out.delete()
+                        check(part.renameTo(out)) { "无法保存已校验的文件" }
                         out.absolutePath
-                    } finally { tunnel?.close() }
+                    } finally {
+                        part.delete()
+                        tunnel?.close()
+                    }
                 }
                 withContext(Dispatchers.IO) {
                     app.database.dao().addTransfer(TransferRecord(direction = "download", name = displayName, size = rec.size, status = "success", detail = saved))
@@ -1669,9 +1719,6 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         appUpdateJob = viewModelScope.launch {
             try {
                 val (installUri, savedLabel) = runInterruptible(Dispatchers.IO) {
-                    val client = OkHttpClient.Builder()
-                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS).build()
                     val proxies = settings.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
                         .map { if (it.endsWith("/")) it else "$it/" }.toList()
                     val candidates = (proxies.map { it + target.url } + target.url).distinct()
@@ -1685,7 +1732,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 mutableAppUpdateTransfer.value = mutableAppUpdateTransfer.value.copy(active = true,
                                     stage = "下载中（源 ${index + 1}/${candidates.size}）", network = null)
                                 val request = Request.Builder().url(sourceUrl).header("User-Agent", "MultiSync").build()
-                                client.newCall(request).execute().use { response ->
+                                updateHttpClient.newCall(request).execute().use { response ->
                                     check(response.isSuccessful) { "下载失败：HTTP ${response.code}" }
                                     val body = response.body ?: error("下载响应为空")
                                     val totalBytes = body.contentLength().takeIf { it > 0 }
@@ -1818,9 +1865,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchLatestRelease(): ReleaseInfo? {
-        val client = OkHttpClient.Builder().connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
-        val apiUrl = "https://api.github.com/repos/A-LIGE-Z/MultiSync/releases/latest"
+        val apiUrl = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
         val proxies = app.settings.state.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
             .map { if (it.endsWith("/")) it else "$it/" }.toList()
         var lastError: Exception? = null
@@ -1828,7 +1873,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val request = Request.Builder().url(url)
                     .header("Accept", "application/vnd.github+json").header("User-Agent", "MultiSync").build()
-                client.newCall(request).execute().use { response ->
+                updateHttpClient.newCall(request).execute().use { response ->
                     if (response.code == 404) return null
                     if (!response.isSuccessful) error("GitHub 返回 HTTP ${response.code}")
                     val body = response.body?.string() ?: return null

@@ -71,6 +71,45 @@ class PrivateDataBackupTest {
         assertThrows(IllegalArgumentException::class.java) { validateTarEntryPaths(listOf("com.other.app/files/a"), setOf("com.example.app")) }
     }
 
+    @Test fun verboseTarValidatorAllowsSafeLinksAndRejectsEscapingSymlinksAndDevices() {
+        validateTarVerboseEntries(
+            listOf(
+                "drwxr-x--- root/root 0 2026-11-29 12:00 com.example.app/",
+                "-rw-r--r-- root/root 120 2026-11-29 12:00 com.example.app/shared_prefs/a.xml",
+                "lrwxrwxrwx root/root 0 2026-11-29 12:00 com.example.app/files/cur -> ../shared_prefs/a.xml",
+                "hrw-r--r-- root/root 0 2026-11-29 12:00 com.example.app/files/h link to com.example.app/shared_prefs/a.xml",
+            ),
+            setOf("com.example.app"),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            validateTarVerboseEntries(
+                listOf("lrwxrwxrwx root/root 0 2026-11-29 12:00 com.example.app/files/evil -> /data/system/users"),
+                setOf("com.example.app"),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateTarVerboseEntries(
+                listOf("lrwxrwxrwx root/root 0 2026-11-29 12:00 com.example.app/files/evil -> ../../com.other.app/a"),
+                setOf("com.example.app"),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateTarVerboseEntries(
+                listOf("hrw-r--r-- root/root 0 2026-11-29 12:00 com.example.app/files/h link to com.other.app/secret"),
+                setOf("com.example.app"),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateTarVerboseEntries(
+                listOf("crw-rw-rw- root/root 1,3 2026-11-29 12:00 com.example.app/files/null"),
+                setOf("com.example.app"),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            validateTarVerboseEntries(listOf("unexpected line"), setOf("com.example.app"))
+        }
+    }
+
     @Test fun uploadListAndVerifiedDownloadRoundTripAndSkipPrivateDataInVersionCatalog() {
         val cloud = FakeCloud()
         val archive = Files.createTempFile("private-data", ".tar.gz").toFile().apply { writeBytes("fake-tar-gz-bytes".toByteArray()) }
