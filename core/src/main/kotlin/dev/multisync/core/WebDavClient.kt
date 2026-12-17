@@ -262,6 +262,15 @@ class WebDavClient(
         }
     }
 
+    override fun delete(path: String): Boolean {
+        checkCancellation()
+        execute(metadataTransport, request(path).delete().build()).use {
+            if (it.code == 404) return true
+            if (!it.isSuccessful) throw WebDavResponseException(it.code, "删除远端文件")
+            return true
+        }
+    }
+
     override fun copyFile(source: String, destination: String): Boolean {
         ensureParent(destination)
         checkCancellation()

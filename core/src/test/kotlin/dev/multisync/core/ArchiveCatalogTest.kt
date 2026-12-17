@@ -14,6 +14,7 @@ class ArchiveCatalogTest {
         override fun exists(path: String) = objects.containsKey(path)
         override fun putFile(path: String, file: File) { objects[path] = file.readBytes() }
         override fun putBytes(path: String, bytes: ByteArray) { objects[path] = bytes }
+        override fun delete(path: String): Boolean { objects.remove(path); return true }
         override fun open(path: String): InputStream = checkNotNull(objects[path]) { "Missing $path" }.inputStream()
         override fun list(path: String): List<RemoteEntry> {
             val normalized = normalizeRemoteDirectory(path)
@@ -70,5 +71,62 @@ class ArchiveCatalogTest {
         assertEquals("keep.tar", files.single().record.originalName)
         assertEquals(1, problems.size)
         assertEquals("$badRoot/records", problems.single().path)
+    }
+
+    @Test fun deleteArchivedFilesUpdatesIndexAndDeletesUnreferencedBlob() {
+        val cloud = FakeCloud()
+        val root = "多端同步/backups"
+        val sha = "d".repeat(64)
+        val blobPath = "$root/objects/${sha.take(2)}/$sha/blob"
+        val rec = ArchiveRecord(
+            deviceId = "dev1", ruleId = "r1", sourceIdentity = "id1", originalName = "solo.zip",
+            objectPath = blobPath, sha256 = sha, size = 16, archivedAt = 300L,
+        )
+        val recId = archiveRecordId(rec.deviceId, rec.ruleId, rec.sourceIdentity, rec.originalName, rec.sha256)
+        cloud.putBytes(blobPath, ByteArray(16) { 1 })
+        cloud.putBytes("$root/records/dev1/$recId.json", SyncJson.encodeToString(rec).toByteArray())
+        cloud.putBytes("$root/records/dev1/index.json", SyncJson.encodeToString(listOf(rec)).toByteArray())
+
+        val removed = cloud.deleteArchivedFiles(listOf(ArchivedFile(root, rec)))
+        assertEquals(1, removed)
+        assertFalse(cloud.exists(blobPath))
+        assertFalse(cloud.exists("$root/records/dev1/$recId.json"))
+        assertFalse(cloud.exists("$root/records/dev1/index.json"))
+
+        val (afterFiles, afterProblems) = RemoteArchiveCatalog(cloud, parallelism = 2).read(listOf(root))
+        assertTrue(afterProblems.isEmpty())
+        assertTrue(afterFiles.isEmpty())
+    }
+
+    @Test fun deleteArchivedFilesKeepsSharedDeduplicatedBlobWhenStillReferenced() {
+        val cloud = FakeCloud()
+        val root = "多端同步/backups"
+        val sha = "e".repeat(64)
+        val blobPath = "$root/objects/${sha.take(2)}/$sha/blob"
+        val rec1 = ArchiveRecord(
+            deviceId = "dev1", ruleId = "r1", sourceIdentity = "id1", originalName = "copy1.zip",
+            objectPath = blobPath, sha256 = sha, size = 24, archivedAt = 400L,
+        )
+        val rec2 = ArchiveRecord(
+            deviceId = "dev2", ruleId = "r2", sourceIdentity = "id2", originalName = "copy2.zip",
+            objectPath = blobPath, sha256 = sha, size = 24, archivedAt = 500L,
+        )
+        val id1 = archiveRecordId(rec1.deviceId, rec1.ruleId, rec1.sourceIdentity, rec1.originalName, rec1.sha256)
+        val id2 = archiveRecordId(rec2.deviceId, rec2.ruleId, rec2.sourceIdentity, rec2.originalName, rec2.sha256)
+        cloud.putBytes(blobPath, ByteArray(24) { 2 })
+        cloud.putBytes("$root/records/dev1/$id1.json", SyncJson.encodeToString(rec1).toByteArray())
+        cloud.putBytes("$root/records/dev1/index.json", SyncJson.encodeToString(listOf(rec1)).toByteArray())
+        cloud.putBytes("$root/records/dev2/$id2.json", SyncJson.encodeToString(rec2).toByteArray())
+        cloud.putBytes("$root/records/dev2/index.json", SyncJson.encodeToString(listOf(rec2)).toByteArray())
+
+        val removed = cloud.deleteArchivedFiles(listOf(ArchivedFile(root, rec1)))
+        assertEquals(1, removed)
+        // Shared deduplicated blob MUST remain intact for dev2!
+        assertTrue(cloud.exists(blobPath))
+        assertFalse(cloud.exists("$root/records/dev1/$id1.json"))
+
+        val (afterFiles, afterProblems) = RemoteArchiveCatalog(cloud, parallelism = 2).read(listOf(root))
+        assertTrue(afterProblems.isEmpty())
+        assertEquals(listOf("copy2.zip"), afterFiles.map { it.record.originalName })
     }
 }

@@ -288,6 +288,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutablePrivateData = MutableStateFlow(PrivateDataState())
     val privateData = mutablePrivateData.asStateFlow()
     private var privateDataJob: Job? = null
+    private var privateDataPrefetchJob: Job? = null
     private var privateDataQuery: PrivateDataQuery? = null
     private val privateDataSnapshots = LinkedHashMap<PrivateDataQuery, PrivateDataSnapshot>(16, 0.75f, true)
     @Volatile private var privateDataGeneration = 0L
@@ -381,6 +382,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    private val mutableRemoteDeleteMessage = MutableStateFlow("")
+    val remoteDeleteMessage = mutableRemoteDeleteMessage.asStateFlow()
     private val mutableRecordsMessage = MutableStateFlow("")
     val recordsMessage = mutableRecordsMessage.asStateFlow()
     fun dismissRecordsMessage() { mutableRecordsMessage.value = "" }
@@ -513,6 +517,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadRemoteVersions(force: Boolean = false, silent: Boolean = false) {
+        prefetchPrivateDataBackups()
         versionsRequested = true
         val sources = versionSources()
         val connection = settings.value
@@ -623,6 +628,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadArchivedFiles(force: Boolean = false, silent: Boolean = false) {
+        prefetchPrivateDataBackups()
         if (!force && archivedJob?.isActive == true) return
         if (!force && mutableArchived.value.loaded && mutableArchived.value.error.isBlank() &&
             mutableArchived.value.checkedAt > 0 && System.currentTimeMillis() - mutableArchived.value.checkedAt < 120_000) return
@@ -752,7 +758,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             }
             else -> uri?.path?.let(::File) ?: File(path)
         }
-        if (file == null || !file.isFile) {
+        if (!file.isFile) {
             copiedBundle?.delete()
             app.coordinator.log("安装分包", "失败", "安装包已删除或无法读取：$path", level = "error")
             toast("安装包已删除或无法读取"); return@action
@@ -823,12 +829,68 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteRemoteReleases(records: List<CatalogRelease>) = action {
+        if (records.isEmpty()) { toast("没有选中的版本"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${records.size} 个远端版本…"
+        try {
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteRemoteReleases(records) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            // Drop the deleted releases locally first so the details page updates immediately.
+            val removed = records.toSet()
+            val remaining = mutableVersions.value.allVersions.filterNot { it in removed }
+            val comparisons = if (mutableApps.value.isEmpty()) mutableVersions.value.comparisons
+                else withContext(Dispatchers.IO) { buildComparisons(mutableApps.value, remaining) }
+            mutableVersions.value = mutableVersions.value.copy(allVersions = remaining, comparisons = comparisons,
+                checkedAt = System.currentTimeMillis())
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
+            loadRemoteVersions(force = true, silent = true)
+            toast("已删除远端文件 $count 个")
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
+    }
+
+    fun deletePrivateDataBackups(rule: AppRule, backups: List<RemotePrivateDataBackup>) = action {
+        if (backups.isEmpty()) { toast("没有选中的备份"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${backups.size} 个私有目录备份…"
+        try {
+            val paths = backups.flatMap { backup ->
+                listOf(backup.record.archivePath, dev.multisync.core.privateDataRecordPath(backup.directory, backup.record.archiveName))
+            }
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteRemoteFiles(paths) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            privateDataSnapshots.remove(PrivateDataQuery(apkConnectionKey(settings.value), rule))
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
+            loadPrivateDataBackups(rule, force = true)
+            toast("已删除远端备份文件 $count 个")
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
+    }
+
     fun downloadSelectedApks(records: List<CatalogRelease>) {
         records.forEach { requestApkDownload(it) { } }
     }
 
     fun uploadSelectedApks(rules: List<AppRule>) {
         rules.forEach { uploadLocalApk(it) }
+    }
+
+    fun deleteArchivedFiles(files: List<ArchivedFile>) = action {
+        if (files.isEmpty()) { toast("没有选中的文件"); return@action }
+        mutableRemoteDeleteMessage.value = "正在删除 ${files.size} 个备份文件…"
+        try {
+            val count = withContext(Dispatchers.IO) {
+                app.coordinator.deleteArchivedFiles(files) { message -> mutableRemoteDeleteMessage.value = message }
+            }
+            val removed = files.toSet()
+            mutableArchived.value = mutableArchived.value.copy(files = mutableArchived.value.files.filterNot { it in removed },
+                checkedAt = System.currentTimeMillis())
+            mutableRemoteDeleteMessage.value = "已删除 $count 个远端文件，正在刷新…"
+            loadArchivedFiles(force = true, silent = true)
+            toast("已删除远端备份文件 $count 个")
+        } catch (e: Exception) { toast("删除失败：${e.message ?: "未知错误"}") }
+        finally { mutableRemoteDeleteMessage.value = "" }
     }
 
     fun downloadSelectedFiles(files: List<ArchivedFile>) {
@@ -1327,6 +1389,54 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             autoInstall = t.autoInstall, deleteExportAfterVerify = t.deleteExportAfterVerify, enabled = t.enabled, trustedSigners = signers)
         withContext(Dispatchers.IO) { dao.putRule(RuleEntity(rule.id, "app", SyncJson.encodeToString(rule))) }
         notify("已按默认规则添加：$label")
+    }
+
+    /** Refresh private-data listings together with the software/file pull so opening a page is instant. */
+    private fun prefetchPrivateDataBackups() {
+        val connection = settings.value
+        if (connection.baseUrl.isBlank()) return
+        privateDataPrefetchJob?.cancel()
+        privateDataPrefetchJob = viewModelScope.launch {
+            try {
+                val appRules = withContext(Dispatchers.IO) {
+                    dao.rules().filter { it.kind == "app" }.mapNotNull {
+                        runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull()
+                    }.filter { it.enabled }
+                }
+                if (appRules.isEmpty()) return@launch
+                val credentials = app.settings.connectionSnapshot()
+                if (apkConnectionKey(credentials.settings) != apkConnectionKey(connection)) return@launch
+                val tunnel = if (connection.sshEnabled) runCatching {
+                    SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl)
+                }.getOrNull() else null
+                try {
+                    val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                        tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
+                    for (rule in appRules) {
+                        if (apkConnectionKey(settings.value) != apkConnectionKey(connection)) return@launch
+                        val query = PrivateDataQuery(apkConnectionKey(connection), rule)
+                        val existing = privateDataSnapshots[query]
+                        if (existing != null && existing.checkedAt != 0L &&
+                            android.os.SystemClock.elapsedRealtime() - existing.checkedAt < PRIVATE_DATA_FRESH_MILLIS) continue
+                        val result = withTimeoutOrNull(30_000) { runInterruptible(Dispatchers.IO) {
+                            val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
+                                .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                            val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
+                            val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
+                                .filter { it.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(it, connection.softwareUploadPath)) }
+                            val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
+                            RemotePrivateDataCatalog(cloud, parallelism = 2)
+                                .readIncremental(dirs, rule.packageName, existing?.result?.recordCache.orEmpty())
+                        } } ?: continue
+                        if (result.problems.isEmpty() && result.backups.size <= 512) {
+                            privateDataSnapshots[query] = PrivateDataSnapshot(result, android.os.SystemClock.elapsedRealtime())
+                            if (privateDataSnapshots.size > 16) privateDataSnapshots.remove(privateDataSnapshots.keys.first())
+                        }
+                    }
+                } finally { tunnel?.close() }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* A prefetch failure must not affect the visible list. */ }
+        }
     }
 
     fun loadPrivateDataBackups(rule: AppRule, force: Boolean = false) {

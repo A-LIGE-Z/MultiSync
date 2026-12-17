@@ -336,6 +336,72 @@ class SyncCoordinator(private val application: SyncApplication) {
         }
     }
 
+    suspend fun deleteRemoteFiles(paths: List<String>, onProgress: (String) -> Unit = {}): Int = runInterruptible(Dispatchers.IO) {
+        if (paths.isEmpty()) return@runInterruptible 0
+        val credentials = application.settings.connectionSnapshot()
+        val settings = credentials.settings
+        check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再操作远端文件" }
+        val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
+        try {
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
+                tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
+            var removed = 0
+            paths.distinct().forEach { path ->
+                onProgress("正在删除 ${path.substringAfterLast('/')}")
+                if (runCatching { cloud.delete(path) }.getOrDefault(false)) removed++
+            }
+            removed
+        } finally { tunnel?.close() }
+    }
+
+    suspend fun deleteArchivedFiles(files: List<ArchivedFile>, onProgress: (String) -> Unit = {}): Int = runInterruptible(Dispatchers.IO) {
+        if (files.isEmpty()) return@runInterruptible 0
+        val credentials = application.settings.connectionSnapshot()
+        val settings = credentials.settings
+        check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再操作远端文件" }
+        val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
+        try {
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
+                tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
+            cloud.deleteArchivedFiles(files, onProgress)
+        } finally { tunnel?.close() }
+    }
+
+    suspend fun deleteRemoteReleases(records: List<CatalogRelease>, onProgress: (String) -> Unit = {}): Int = runInterruptible(Dispatchers.IO) {
+        if (records.isEmpty()) return@runInterruptible 0
+        val paths = mutableListOf<String>()
+        // Resolve matching record files first, then remove artifacts through the normal connection.
+        val credentials = application.settings.connectionSnapshot()
+        val settings = credentials.settings
+        check(!needsLocalNetwork(settings) || hasLocalNetworkAccess(application)) { "请在设置中允许局域网访问，再操作远端文件" }
+        val tunnel = if (settings.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), settings.baseUrl) else null
+        try {
+            val cloud = WebDavClient(tunnel?.davUrl ?: settings.baseUrl, settings.username, credentials.password,
+                tunnel != null || settings.allowHttp, secureTunnel = tunnel != null)
+            records.forEach { record ->
+                val dir = normalizeRemoteDirectory(record.directory)
+                val releasesDir = "$dir/releases"
+                runCatching { cloud.list(releasesDir) }.getOrDefault(emptyList()).forEach { entry ->
+                    if (!entry.isDirectory && entry.name.endsWith(".json", true)) {
+                        val candidate = remoteChildPath(releasesDir, entry.name)
+                        val decoded = runCatching {
+                            SyncJson.decodeFromString<Release>(cloud.readBytes(candidate, 256 * 1024).toString(Charsets.UTF_8))
+                        }.getOrNull()
+                        if (decoded?.packageName == record.release.packageName && decoded.versionCode == record.release.versionCode &&
+                            decoded.sha256 == record.release.sha256) paths.add(candidate)
+                    }
+                }
+                paths.add(resolveReleaseApkPath(dir, record.release) ?: record.release.apkPath)
+            }
+            var removed = 0
+            paths.distinct().forEach { path ->
+                onProgress("正在删除 ${path.substringAfterLast('/')}")
+                if (runCatching { cloud.delete(path) }.getOrDefault(false)) removed++
+            }
+            removed
+        } finally { tunnel?.close() }
+    }
+
     private fun openDestinationOutput(uri: Uri): java.io.OutputStream =
         if (uri.scheme == "file") {
             val file = File(requireNotNull(uri.path) { "保存路径无效" })
@@ -553,9 +619,15 @@ class SyncCoordinator(private val application: SyncApplication) {
         stats.filesFound.incrementAndGet()
         if (relativeDir.isNotBlank()) stats.foldersFound.add(rule.id + ":" + relativeDir)
         if (observed == null || observed.size != size || observed.modified != modified) {
-            dao.putObservation(Observation(key, size, modified, now))
-            waiting.incrementAndGet()
-            return false
+            // A file whose own mtime is already older than the stability window is stable on first sight.
+            val stableSince = if (modified > 0 && now - modified >= rule.stableSeconds * 1000L) {
+                now - rule.stableSeconds * 1000L
+            } else now
+            dao.putObservation(Observation(key, size, modified, stableSince))
+            if (now - stableSince < rule.stableSeconds * 1000L) {
+                waiting.incrementAndGet()
+                return false
+            }
         } else if (now - observed.stableSince < rule.stableSeconds * 1000) {
             waiting.incrementAndGet()
             return false
@@ -983,7 +1055,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                         } else null
                         if (previous?.let { it.schema == 1 && it.packageName == rule.packageName && it.versionCode == version(installed) &&
                             it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == apkPath && it.signerDigests == signers(installed) } != true ||
-                            (splitFiles.isNotEmpty() && previous?.splitPaths.orEmpty().size != splitFiles.size)) {
+                            (splitFiles.isNotEmpty() && previous.splitPaths.size != splitFiles.size)) {
                             exportLocal(rule, temporary, exportName, hash)
                             runBlocking { log(rule.name, "发布安装包", runId = runId, scope = SyncScope.APPS) }
                             val reusablePaths = listOfNotNull(previous?.takeIf {

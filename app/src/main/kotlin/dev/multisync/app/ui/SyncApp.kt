@@ -11,6 +11,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
@@ -45,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -1420,7 +1423,18 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             onConfirm = { model.restorePrivateData(targetRule, targetBackup); pendingRestore = null },
             onDismiss = { pendingRestore = null })
     }
+    var selectedPrivateKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeletePrivate by remember { mutableStateOf<List<RemotePrivateDataBackup>?>(null) }
+    fun privateKey(backup: RemotePrivateDataBackup) = backup.record.archivePath + "|" + backup.record.sha256
+    pendingDeletePrivate?.let { targets ->
+        MiuixConfirmDialog(show = true, title = "删除远端私有目录备份",
+            message = "将永久删除选中的 ${targets.size} 个私有目录备份文件及对应记录，此操作不可撤销。确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deletePrivateDataBackups(rule, targets); selectedPrivateKeys = emptySet(); pendingDeletePrivate = null },
+            onDismiss = { pendingDeletePrivate = null })
+    }
     val observedState by model.privateData.collectAsStateWithLifecycle()
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
@@ -1463,6 +1477,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             appsTransfer.category in setOf("应用数据备份", "应用数据恢复")) {
             item { TransferCard(appsTransfer, cancel = appsTransfer.cancellationAction(model::cancelAppsSync)) }
         }
+        if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
         if (state.error.isNotBlank()) {
             item { UiCard { AppText(state.error, size = 12.sp, color = Color(0xFFD95454), maxLines = 4) } }
         }
@@ -1478,11 +1493,31 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
             item { UiCard { AppText("远端暂无此软件的私有目录备份文件。", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
         }
         if (state.backups.isNotEmpty()) {
+            if (selectedPrivateKeys.isNotEmpty()) item {
+                UiCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("已选 ${selectedPrivateKeys.size} 个备份", Modifier.weight(1f), weight = FontWeight.Medium)
+                        ActionButton("取消", { selectedPrivateKeys = emptySet() }, compact = true, primary = false)
+                        ActionButton("删除远端", {
+                            pendingDeletePrivate = state.backups.filter { privateKey(it) in selectedPrivateKeys }
+                        }, compact = true)
+                    }
+                }
+            }
             item { SectionLabel("远端私有目录文件（${state.backups.size}）") }
             items(state.backups, key = { it.record.archivePath + "|" + it.record.sha256 }) { backup ->
                 val rec = backup.record
                 val deviceLabel = rec.deviceName.ifBlank { if (rec.deviceId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
-                UiCard(padding = PaddingValues(14.dp)) {
+                Box(Modifier.pointerInput(backup) { detectTapGestures(onLongPress = {
+                    val key = privateKey(backup); selectedPrivateKeys = if (key in selectedPrivateKeys) selectedPrivateKeys - key else selectedPrivateKeys + key
+                }, onTap = {
+                    if (selectedPrivateKeys.isNotEmpty()) { val key = privateKey(backup); selectedPrivateKeys = if (key in selectedPrivateKeys) selectedPrivateKeys - key else selectedPrivateKeys + key }
+                }) }) {
+                UiCard(modifier = if (privateKey(backup) in selectedPrivateKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, RoundedCornerShape(18.dp)) else Modifier, padding = PaddingValues(14.dp)) {
+                    if (privateKey(backup) in selectedPrivateKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                        AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                    }
                     AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
                     Spacer(Modifier.height(6.dp))
                     AppText("$deviceLabel · ${fmtBytes(rec.size, locale)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
@@ -1495,18 +1530,16 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                         AppText("包含分区：${rec.sections.joinToString(" / ")}", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
                     }
                     Spacer(Modifier.height(10.dp))
-                    ActionButton(
-                        if (state.busy) "处理中…" else "下载并恢复",
-                        {
-                            val downgradeWarn = if (localApp != null && rec.versionCode > localApp.versionCode)
-                                "\n\n⚠️ 警告：该备份来自更高版本（${versionLabel(rec.versionName, rec.versionCode)}），而本机当前版本较低（${versionLabel(localApp.versionName, localApp.versionCode)}），直接恢复可能导致应用闪退，建议先下载安装最新 APK 再恢复。"
-                            else ""
-                            pendingRestore = rule to backup
-                        },
-                        Modifier.fillMaxWidth(),
-                        compact = true,
-                        enabled = !state.busy && !state.stale && localApp != null,
-                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton("删除", { pendingDeletePrivate = listOf(backup) }, Modifier.weight(1f), compact = true, primary = false)
+                        ActionButton(
+                            if (state.busy) "处理中…" else "下载并恢复",
+                            { pendingRestore = rule to backup },
+                            Modifier.weight(1f), compact = true,
+                            enabled = !state.busy && !state.stale && localApp != null,
+                        )
+                    }
+                }
                 }
             }
         }
@@ -1743,7 +1776,16 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
     fun folderKey(name: String): String = "DIR::" + name
     fun folderFull(name: String): String = if (folder.isBlank()) name else folder + "/" + name
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeleteFiles by remember { mutableStateOf<List<ArchivedFile>?>(null) }
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val selectionMode = selected.isNotEmpty()
+    pendingDeleteFiles?.let { targets ->
+        MiuixConfirmDialog(show = true, title = "删除远端备份文件",
+            message = "将永久删除选中的 ${targets.size} 个备份文件及对应记录，此操作不可撤销。确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deleteArchivedFiles(targets); selected = emptySet(); pendingDeleteFiles = null },
+            onDismiss = { pendingDeleteFiles = null })
+    }
     fun toggle(k: String) { selected = if (k in selected) selected - k else selected + k }
     BackHandler(enabled = selectionMode) { selected = emptySet() }
     val prefix = if (folder.isBlank()) "" else folder + "/"
@@ -1807,6 +1849,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         ActionButton(if (allSel) "取消全选" else "全选", {
                             selected = if (allSel) emptySet() else allKeys
                         }, compact = true, primary = false)
+                        ActionButton("删除选中", { pendingDeleteFiles = selectedFileList() }, compact = true, primary = false)
                         ActionButton("下载选中(${selected.size})", {
                             val sel = selectedFileList()
                             selected = emptySet(); model.downloadSelectedFiles(sel)
@@ -1830,6 +1873,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                 AppText("⬆ 返回上级", weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary)
             }
         }
+        if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
         if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
         items(subFolders, key = { "folder:" + folder + "/" + it }) { name ->
             val dk = folderKey(name)
@@ -1905,7 +1949,10 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
                         dl?.status == "已下载" -> "已下载"
                         else -> "下载"
                     }
-                    ActionButton(label, { model.downloadArchivedFile(f) }, compact = true, primary = !(dl?.active == true))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ActionButton("删除", { pendingDeleteFiles = listOf(f) }, compact = true, primary = false)
+                        ActionButton(label, { model.downloadArchivedFile(f) }, compact = true, primary = !(dl?.active == true))
+                    }
                 }
             }
         }
@@ -2521,7 +2568,7 @@ private fun AboutPage(model: SyncViewModel) {
 }
 
 @Composable
-private fun MiuixConfirmDialog(show: Boolean, title: String, message: String, confirmText: String,
+internal fun MiuixConfirmDialog(show: Boolean, title: String, message: String, confirmText: String,
                                onConfirm: () -> Unit, onDismiss: () -> Unit) {
     if (!show) return
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {

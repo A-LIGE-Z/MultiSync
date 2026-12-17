@@ -8,6 +8,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 
 data class ArchivedFile(val directory: String, val record: ArchiveRecord)
 
@@ -87,4 +88,72 @@ class RemoteArchiveCatalog(private val cloud: CloudGateway, private val parallel
             first.get()?.let { throw it }
         } finally { pool.shutdownNow() }
     }
+}
+
+/**
+ * Safely deletes archived backup entries:
+ * 1) deletes each individual `records/<device>/<id>.json`,
+ * 2) updates (or deletes when empty) each affected `records/<device>/index.json` so deleted records never resurrect,
+ * 3) deletes deduplicated `objects/<sha2>/<sha>/blob` ONLY when all remaining records in the root were read cleanly
+ *    and none of them still reference that SHA-256.
+ */
+fun CloudGateway.deleteArchivedFiles(
+    files: List<ArchivedFile>,
+    onProgress: (String) -> Unit = {},
+): Int {
+    if (files.isEmpty()) return 0
+    var removedCount = 0
+    val byRoot = files.groupBy { normalizeRemoteDirectory(it.directory) }
+    for ((root, rootFiles) in byRoot) {
+        checkCancellation()
+        val removedIdsByDevice = mutableMapOf<String, MutableSet<String>>()
+        for (item in rootFiles) {
+            checkCancellation()
+            val rec = item.record
+            val recordId = archiveRecordId(rec.deviceId, rec.ruleId, rec.sourceIdentity, rec.originalName, rec.sha256)
+            val recordPath = remoteChildPath(root, "records/${rec.deviceId}/$recordId.json")
+            onProgress("正在删除记录 ${rec.originalName}")
+            val deleted = runCatching { delete(recordPath) }.getOrDefault(false)
+            if (deleted) removedCount++
+            removedIdsByDevice.getOrPut(rec.deviceId) { mutableSetOf() }.add(recordId)
+        }
+        for ((deviceId, removedIds) in removedIdsByDevice) {
+            checkCancellation()
+            val indexPath = remoteChildPath(root, "records/$deviceId/index.json")
+            if (!runCatching { exists(indexPath) }.getOrDefault(false)) continue
+            val existing = runCatching {
+                SyncJson.decodeFromString<List<ArchiveRecord>>(readBytes(indexPath, 4 * 1024 * 1024).toString(Charsets.UTF_8))
+            }.getOrNull() ?: continue
+            val remaining = existing.filterNot { rec ->
+                archiveRecordId(rec.deviceId, rec.ruleId, rec.sourceIdentity, rec.originalName, rec.sha256) in removedIds
+            }
+            if (remaining.size != existing.size) {
+                onProgress("正在更新索引 $deviceId")
+                if (remaining.isEmpty()) {
+                    runCatching { delete(indexPath) }
+                } else {
+                    runCatching { commitVerified(indexPath, SyncJson.encodeToString(remaining).toByteArray()) }
+                }
+            }
+        }
+        val (remainingFiles, problems) = RemoteArchiveCatalog(this, parallelism = 4).read(listOf(root))
+        if (problems.isEmpty()) {
+            val referencedShas = remainingFiles.map { it.record.sha256 }.toSet()
+            val candidateBlobs = linkedSetOf<String>()
+            for (item in rootFiles) {
+                val rec = item.record
+                if (rec.sha256 in referencedShas) continue
+                candidateBlobs.add(remoteChildPath(root, "objects/${rec.sha256.take(2)}/${rec.sha256}/blob"))
+                if (rec.objectPath.isNotBlank()) {
+                    runCatching { normalizeRemotePath(rec.objectPath) }.getOrNull()?.let(candidateBlobs::add)
+                }
+            }
+            for (blobPath in candidateBlobs) {
+                checkCancellation()
+                onProgress("正在清理对象 ${blobPath.substringAfterLast('/')}")
+                runCatching { delete(blobPath) }
+            }
+        }
+    }
+    return removedCount
 }

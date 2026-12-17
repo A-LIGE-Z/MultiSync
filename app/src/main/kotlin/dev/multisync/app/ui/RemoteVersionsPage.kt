@@ -3,6 +3,8 @@ package dev.multisync.app.ui
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -10,10 +12,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -134,6 +138,7 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
     val locale = LocalConfiguration.current.locales[0]
     val state by model.remoteVersions.collectAsStateWithLifecycle()
     val downloads by model.apkDownloads.collectAsStateWithLifecycle()
+    val deleteMessage by model.remoteDeleteMessage.collectAsStateWithLifecycle()
     val dl = downloads[packageName]
     val downloading = dl?.active == true
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"), model::startApkDownload)
@@ -152,9 +157,36 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
             .firstOrNull { it.packageName == packageName }
     }
     val uploadingThis = rule != null && rule.packageName in uploading
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDelete by remember { mutableStateOf<List<CatalogRelease>?>(null) }
+    val allRemote = remember(state.allVersions, packageName) { state.allVersions.filter { it.release.packageName == packageName } }
+    fun recordKey(record: CatalogRelease) = record.release.apkPath + "|" + record.release.sha256
+    fun toggleSelection(record: CatalogRelease) {
+        val key = recordKey(record)
+        selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
+    }
+    pendingDelete?.let { targets ->
+        MiuixConfirmDialog(show = true, title = "删除远端文件",
+            message = "将永久删除选中的 ${targets.size} 个版本的远端安装包和发布记录，此操作不可撤销。确定继续？",
+            confirmText = "确定删除",
+            onConfirm = { model.deleteRemoteReleases(targets); selectedKeys = emptySet(); pendingDelete = null },
+            onDismiss = { pendingDelete = null })
+    }
     LaunchedEffect(Unit) { model.observeApkDownloads(); model.showCachedVersions() }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (selectedKeys.isNotEmpty()) item {
+                UiCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppText("已选 ${selectedKeys.size} 个版本", Modifier.weight(1f), weight = FontWeight.Medium)
+                        ActionButton("取消", { selectedKeys = emptySet() }, compact = true, primary = false)
+                        ActionButton("删除远端", {
+                            pendingDelete = allRemote.filter { recordKey(it) in selectedKeys }
+                        }, compact = true)
+                    }
+                }
+            }
+            if (deleteMessage.isNotBlank()) item { UiCard { AppText(deleteMessage, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2) } }
             if (dl != null && (dl.active || dl.error.isNotBlank())) item {
                 UiCard {
                     AppText(dl.status, weight = FontWeight.Medium, color = MiuixTheme.colorScheme.primary, maxLines = 2)
@@ -186,7 +218,12 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                 items(remoteOnlyReleases.withIndex().toList(), key = { "remote-${it.index}" }) { indexed ->
                     val record = indexed.value
                     val release = record.release
-                    UiCard {
+                    Box(Modifier.pointerInput(record) { detectTapGestures(onLongPress = { toggleSelection(record) }, onTap = { if (selectedKeys.isNotEmpty()) toggleSelection(record) }) }) {
+                    UiCard(modifier = if (recordKey(record) in selectedKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) else Modifier) {
+                        if (recordKey(record) in selectedKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                            AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                        }
                         AppText(versionLabel(release.versionName, release.versionCode), weight = FontWeight.SemiBold, maxLines = 2)
                         Spacer(Modifier.height(10.dp))
                         VersionValue("发布时间", formatTime(release.publishedAt, locale))
@@ -196,7 +233,11 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                         VersionValue("安装包文件", release.apkPath.substringAfterLast('/'))
                         VersionValue("SHA-256", release.sha256)
                         Spacer(Modifier.height(12.dp))
-                        ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.fillMaxWidth(), primary = false)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("删除", { pendingDelete = listOf(record) }, Modifier.weight(1f), primary = false, compact = true)
+                            ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
+                        }
+                    }
                     }
                 }
                 item { AppText("版本按软件内部版本号排序。信息来自发布记录，安装前会再次校验实际 APK。", size = 11.sp,
@@ -236,7 +277,12 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                     items(comparison.versions.withIndex().toList(), key = { it.index }) { indexed ->
                         val record = indexed.value
                         val release = record.release
-                        UiCard {
+                        Box(Modifier.pointerInput(record) { detectTapGestures(onLongPress = { toggleSelection(record) }, onTap = { if (selectedKeys.isNotEmpty()) toggleSelection(record) }) }) {
+                        UiCard(modifier = if (recordKey(record) in selectedKeys) Modifier.border(2.dp, MiuixTheme.colorScheme.primary, androidx.compose.foundation.shape.RoundedCornerShape(18.dp)) else Modifier) {
+                            if (recordKey(record) in selectedKeys) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp), tint = MiuixTheme.colorScheme.primary)
+                                AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
+                            }
                             AppText(versionLabel(release.versionName, release.versionCode), weight = FontWeight.SemiBold, maxLines = 2)
                             Spacer(Modifier.height(6.dp))
                             val compatibility = compatibilityMessage(release, comparison)
@@ -249,7 +295,11 @@ internal fun RemoteVersionDetails(model: SyncViewModel, packageName: String, ope
                             VersionValue("安装包文件", release.apkPath.substringAfterLast('/'))
                             VersionValue("SHA-256", release.sha256)
                             Spacer(Modifier.height(12.dp))
-                            ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.fillMaxWidth(), primary = false)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton("删除", { pendingDelete = listOf(record) }, Modifier.weight(1f), primary = false, compact = true)
+                                ActionButton(if (downloading) "下载中，前往下载记录查看" else "下载此版本", { requestDownload(record) }, Modifier.weight(1f), primary = false, compact = true)
+                            }
+                        }
                         }
                     }
                     item { AppText("版本按软件内部版本号排序。信息来自发布记录，安装前会再次校验实际 APK。", size = 11.sp,
