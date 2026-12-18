@@ -8,15 +8,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
@@ -159,7 +163,12 @@ fun SyncApp(model: SyncViewModel) {
         isAppearanceLightStatusBars = !dark
         isAppearanceLightNavigationBars = !dark
     } } }
-    LaunchedEffect(message) { if (message.isNotBlank()) { delay(7000); model.dismissMessage() } }
+    LaunchedEffect(message) {
+        if (message.isNotBlank()) {
+            delay(if (message.length > 26) 6500 else 3500)
+            model.dismissMessage()
+        }
+    }
     BackHandler(enabled = detail.isNotEmpty()) { closeDetail() }
     val updatePrompt by model.updatePrompt.collectAsStateWithLifecycle()
     val pendingInstall by model.pendingInstall.collectAsStateWithLifecycle()
@@ -298,12 +307,6 @@ fun SyncApp(model: SyncViewModel) {
                         }
                     }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
-                        if (message.isNotBlank()) UiCard(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), PaddingValues(10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                AppText(message, Modifier.weight(1f), size = 12.sp, color = MiuixTheme.colorScheme.primary, maxLines = 3)
-                                IconButton(onClick = model::dismissMessage) { Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(18.dp)) }
-                            }
-                        }
                         if (appUpdateTransfer.active && !(detail.isEmpty() && tab == 2)) {
                             Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                                 TransferCard(appUpdateTransfer, cancel = model::cancelAppUpdateDownload, cancelLabel = "取消下载")
@@ -350,6 +353,41 @@ fun SyncApp(model: SyncViewModel) {
                                     .clip(CircleShape).background(MiuixTheme.colorScheme.primary)
                                     .clickable { if (tab == 0) detail = "picker" else newBackup() }, contentAlignment = Alignment.Center) {
                                     Icon(Icons.Outlined.Add, if (tab == 0) "添加软件" else "添加文件备份规则", Modifier.size(28.dp), tint = Color.White)
+                                }
+                            }
+                            var visibleMessage by remember { mutableStateOf("") }
+                            if (message.isNotBlank()) visibleMessage = message
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = message.isNotBlank(),
+                                enter = fadeIn() + slideInVertically { -it / 2 },
+                                exit = fadeOut() + slideOutVertically { -it / 2 },
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                            ) {
+                                val shape = RoundedCornerShape(16.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .widthIn(max = 520.dp)
+                                        .fillMaxWidth()
+                                        .shadow(8.dp, shape)
+                                        .clip(shape)
+                                        .background(MiuixTheme.colorScheme.surface)
+                                        .border(0.8.dp, MiuixTheme.colorScheme.outline.copy(alpha = 0.25f), shape)
+                                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    AppText(
+                                        visibleMessage,
+                                        Modifier.weight(1f),
+                                        size = 12.sp,
+                                        color = MiuixTheme.colorScheme.primary,
+                                        maxLines = 3,
+                                    )
+                                    IconButton(onClick = model::dismissMessage) {
+                                        Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(18.dp))
+                                    }
                                 }
                             }
                         }

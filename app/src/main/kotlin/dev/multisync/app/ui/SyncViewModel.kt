@@ -1416,10 +1416,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 .firstOrNull { it.packageName == installed.packageName }
         }
         if (!add) {
-            if (existing != null) { dao.deleteRule(existing.id); notify("已移除软件规则：${installed.label}") }
+            if (existing != null) dao.deleteRule(existing.id)
             return@action
         }
-        if (existing != null) { notify("已有软件规则：${installed.label}"); return@action }
+        if (existing != null) return@action
         val t = app.settings.defaultAppRule() ?: AppRule(id = "", name = "", packageName = "", remotePath = "",
             publish = true, subscribe = false, autoInstall = false, followUploadPath = true)
         val info = app.coordinator.packageInfo(installed.packageName)
@@ -1431,7 +1431,6 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         val rule = base.copy(remotePath = destination, publish = t.publish, subscribe = t.subscribe && signers.isNotEmpty(),
             autoInstall = t.autoInstall, deleteExportAfterVerify = t.deleteExportAfterVerify, enabled = t.enabled, trustedSigners = signers)
         withContext(Dispatchers.IO) { dao.putRule(RuleEntity(rule.id, "app", SyncJson.encodeToString(rule))) }
-        notify("已按默认规则添加：$label")
     }
 
     /** Refresh private-data listings together with the software/file pull so opening a page is instant. */
