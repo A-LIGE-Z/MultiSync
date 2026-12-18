@@ -159,4 +159,25 @@ class WebDavClientTest {
             assertFalse(client.copyFile("old.apk", "name.apk"))
         } finally { server.shutdown() }
     }
+
+    @Test fun ensuredParentDirectoriesAreCachedAcrossConsecutiveUploads() {
+        val server = MockWebServer().apply { start() }
+        try {
+            val client = WebDavClient(server.url("/dav/").toString(), "u", "p", true)
+            // First putBytes creates parent dirs once (apps, apps/demo) + PUT
+            server.enqueue(MockResponse().setResponseCode(201))
+            server.enqueue(MockResponse().setResponseCode(201))
+            server.enqueue(MockResponse().setResponseCode(201))
+            client.putBytes("apps/demo/r1.json", "{}".toByteArray())
+            // Second putBytes under same parent skips all MKCOL calls and sends PUT directly
+            server.enqueue(MockResponse().setResponseCode(201))
+            client.putBytes("apps/demo/r2.json", "{}".toByteArray())
+
+            assertEquals(4, server.requestCount)
+            assertEquals("MKCOL", server.takeRequest().method)
+            assertEquals("MKCOL", server.takeRequest().method)
+            assertEquals("PUT", server.takeRequest().method)
+            assertEquals("PUT", server.takeRequest().method)
+        } finally { server.shutdown() }
+    }
 }

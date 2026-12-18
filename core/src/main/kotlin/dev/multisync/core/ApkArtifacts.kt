@@ -95,7 +95,7 @@ fun CloudGateway.publishNamedApk(path: String, legacyPaths: List<String>, snapsh
         }
     }
     stage("上传中")
-    try { putFile(path, snapshot) }
+    try { putFile(path, snapshot, expected) }
     catch (exception: Exception) {
         if (exception !is IOException &&
             !(exception is WebDavResponseException && (exception.statusCode >= 500 || exception.statusCode == 423)) &&

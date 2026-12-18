@@ -260,4 +260,22 @@ class ArchiveEngineTest {
             assertEquals(1, cloud.contentUploads)
         } finally { file.delete() }
     }
+
+    @Test fun deferredBatchIndexFlushWritesIndexOnceForMultipleArchivedFiles() {
+        val cloud = FakeCloud()
+        val file1 = Files.createTempFile("batch1", ".bin").toFile().apply { writeText("first payload") }
+        val file2 = Files.createTempFile("batch2", ".bin").toFile().apply { writeText("second payload") }
+        try {
+            val engine = ArchiveEngine(cloud)
+            val r1 = engine.archive(file1, "a.bin", "id-1", "backups", "dev-1", "rule-1", false, { true }, { true }, updateIndex = false)
+            val r2 = engine.archive(file2, "b.bin", "id-2", "backups", "dev-1", "rule-1", false, { true }, { true }, updateIndex = false)
+            assertFalse(cloud.exists("backups/records/dev-1/index.json"))
+            cloud.flushDeviceArchiveIndex("backups", "dev-1", listOfNotNull(r1.record, r2.record))
+            val indexed = cloud.readDeviceArchiveIndex("backups", "dev-1")
+            assertEquals(setOf("a.bin", "b.bin"), indexed.map { it.originalName }.toSet())
+        } finally {
+            file1.delete()
+            file2.delete()
+        }
+    }
 }

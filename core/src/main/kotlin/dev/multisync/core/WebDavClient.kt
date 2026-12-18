@@ -4,7 +4,9 @@ import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.Credentials
@@ -90,6 +92,10 @@ class WebDavClient(
         .callTimeout(when (linkKind) { LinkKind.LOOPBACK -> 20L; LinkKind.LAN -> 30L; LinkKind.PUBLIC -> 50L }, TimeUnit.SECONDS).build()
     private val authorization = Credentials.basic(username, password, Charsets.UTF_8)
     private val openList = if (preferOpenListUpload) OpenListUploader(base, username, password, trackedClient, onTransfer, onEvent = onUploadEvent) else null
+    // Confirmed remote directories in this session so repeated PUTs don't repeat MKCOL/HEAD/PROPFIND per ancestor.
+    private val ensuredParents = ConcurrentHashMap.newKeySet<String>()
+    // Only pace public requests briefly after a real 429/503 throttle instead of sleeping unconditionally on every call.
+    private val throttleUntilNanos = AtomicLong(0L)
 
     internal fun url(path: String): HttpUrl {
         if (path.isEmpty() || path == "/") return base
@@ -136,6 +142,9 @@ class WebDavClient(
             }
             val code = response.code
             if (retryableMethod && (code == 429 || code == 503 || code == 408 || (code in 520..527) || code == 500 || code == 502 || code == 504)) {
+                if (code == 429 || code == 503) {
+                    throttleUntilNanos.set(System.nanoTime() + TimeUnit.SECONDS.toNanos(30))
+                }
                 val retryAfterMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.let { it * 1000L }
                 if (attempts < 3) {
                     response.close()
@@ -147,8 +156,8 @@ class WebDavClient(
                     attempts++
                     continue
                 }
-            } else if ((code in 200..299 || code == 207) && linkKind == LinkKind.PUBLIC) {
-                // brief, uniform spacing between successful calls on public links to avoid CDN burst rate limits
+            } else if ((code in 200..299 || code == 207) && linkKind == LinkKind.PUBLIC && System.nanoTime() < throttleUntilNanos.get()) {
+                // Only space out requests briefly while recovering from an observed CDN/server throttle.
                 try { Thread.sleep(150) } catch (interrupted: InterruptedException) { Thread.currentThread().interrupt(); throw InterruptedIOException("任务已取消") }
             }
             return response
@@ -210,11 +219,21 @@ class WebDavClient(
         list("")
     }
 
+    private fun markDirectoryKnown(path: String) {
+        val normalized = runCatching { normalizeRemotePath(path) }.getOrNull() ?: return
+        if (normalized.isBlank()) return
+        val segments = normalized.split('/')
+        for (index in segments.indices) {
+            ensuredParents.add(segments.take(index + 1).joinToString("/"))
+        }
+    }
+
     private fun ensureParent(path: String) {
         val segments = normalizeRemotePath(path).split('/').dropLast(1)
         for (index in segments.indices) {
             checkCancellation()
             val parent = segments.take(index + 1).joinToString("/")
+            if (parent in ensuredParents) continue
             execute(transport, request(parent).method("MKCOL", null).build()).use {
                 if (!it.isSuccessful) {
                     val code = it.code
@@ -226,14 +245,17 @@ class WebDavClient(
                     while (!existsNow && tries < 6) { Thread.sleep(300); existsNow = runCatching { exists(parent) }.getOrDefault(false); tries++ }
                     check(existsNow) { "远端目录创建失败（HTTP $code）" }
                 }
+                ensuredParents.add(parent)
             }
         }
     }
 
-    override fun putFile(path: String, file: File) {
+    override fun putFile(path: String, file: File) = putFile(path, file, null)
+
+    override fun putFile(path: String, file: File, expected: FileDigest?) {
         ensureParent(path)
         openList?.inspectDestination(path)
-        if (openList?.upload(path, file) { expected -> verify(path, expected) } == true) return
+        if (openList?.upload(path, file, expected) { digest -> verify(path, digest) } == true) return
         val delegate = file.asRequestBody("application/octet-stream".toMediaType())
         val tracker = TransferTracker(TransferDirection.UPLOAD, path, delegate.contentLength(), onTransfer)
         val body = object : RequestBody() {
@@ -359,6 +381,7 @@ class WebDavClient(
                 output.toByteArray()
             }
         }
+        markDirectoryKnown(path)
         return parseListing(bytes, url(path))
     }
 

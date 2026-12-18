@@ -61,6 +61,8 @@ internal fun SyncTransferState.taskStatusLabel(): String {
         stage == "下载完成" || stage == "上传完成" -> "正在收尾"
         stage.contains("连接") && stage.contains("通道") -> "正在连接服务器"
         stage.contains("扫描") -> "正在扫描文件"
+        stage.startsWith("读取远端版本 ") -> stage
+        stage.contains("索引") -> "正在更新索引"
         stage.contains("远端版本") || stage == "检查更新" -> "正在对比远端版本"
         stage.contains("上传") && !stage.contains("通道") && !stage.contains("跳过") ||
              (progress?.direction == TransferDirection.UPLOAD && progress.phase == TransferPhase.TRANSFERRING) -> "正在上传"

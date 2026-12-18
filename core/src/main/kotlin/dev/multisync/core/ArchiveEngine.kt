@@ -11,6 +11,7 @@ import kotlinx.serialization.decodeFromString
 interface CloudGateway {
     fun exists(path: String): Boolean
     fun putFile(path: String, file: File)
+    fun putFile(path: String, file: File, expected: FileDigest?) = putFile(path, file)
     fun putBytes(path: String, bytes: ByteArray)
     fun open(path: String): InputStream
     fun list(path: String): List<RemoteEntry>
@@ -74,7 +75,7 @@ fun CloudGateway.uploadVerified(path: String, snapshot: File, expected: FileDige
         catch (_: RemoteContentMismatch) { stage("修复不完整的远端文件") }
     }
     stage("上传中")
-    try { putFile(path, snapshot) }
+    try { putFile(path, snapshot, expected) }
     catch (exception: Exception) {
         if (exception !is java.io.IOException &&
             !(exception is WebDavResponseException && (exception.statusCode >= 500 || exception.statusCode == 423)) &&
@@ -99,7 +100,41 @@ fun CloudGateway.commitVerified(path: String, bytes: ByteArray) {
     check(readBytes(path).contentEquals(bytes)) { "记录提交校验失败，本地文件已保留" }
 }
 
-data class ArchiveResult(val uploaded: Boolean, val deleted: Boolean, val sourceChanged: Boolean, val objectPath: String)
+data class ArchiveResult(
+    val uploaded: Boolean,
+    val deleted: Boolean,
+    val sourceChanged: Boolean,
+    val objectPath: String,
+    val record: ArchiveRecord? = null,
+)
+
+fun CloudGateway.readDeviceArchiveIndex(remoteDirectory: String, deviceId: String): List<ArchiveRecord> {
+    val root = normalizeRemoteDirectory(remoteDirectory)
+    val indexPath = remoteChildPath(root, "records/$deviceId/index.json")
+    if (!exists(indexPath)) return emptyList()
+    return runCatching {
+        SyncJson.decodeFromString<List<ArchiveRecord>>(readBytes(indexPath, 4 * 1024 * 1024).toString(Charsets.UTF_8))
+    }.getOrDefault(emptyList())
+}
+
+fun CloudGateway.flushDeviceArchiveIndex(
+    remoteDirectory: String,
+    deviceId: String,
+    newRecords: List<ArchiveRecord>,
+    preloadedExisting: List<ArchiveRecord>? = null,
+) {
+    if (newRecords.isEmpty()) return
+    val root = normalizeRemoteDirectory(remoteDirectory)
+    val indexPath = remoteChildPath(root, "records/$deviceId/index.json")
+    val existing = preloadedExisting ?: readDeviceArchiveIndex(root, deviceId)
+    val newKeys = newRecords.mapTo(HashSet(newRecords.size)) {
+        listOf(it.deviceId, it.ruleId, it.sourceIdentity, it.originalName, it.sha256)
+    }
+    val merged = (existing.filterNot {
+        listOf(it.deviceId, it.ruleId, it.sourceIdentity, it.originalName, it.sha256) in newKeys
+    } + newRecords).sortedByDescending { it.archivedAt }.take(2000)
+    commitVerified(indexPath, SyncJson.encodeToString(merged).toByteArray())
+}
 
 class ArchiveEngine(private val cloud: CloudGateway) {
     fun archive(
@@ -112,6 +147,7 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         relativePath: String = "",
         deviceName: String = "",
         snapshotDigest: FileDigest? = null,
+        updateIndex: Boolean = true,
     ): ArchiveResult {
         val root = normalizeRemoteDirectory(remoteDirectory)
         val expected = snapshotDigest ?: run {
@@ -137,24 +173,17 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         if (previous?.copy(archivedAt = record.archivedAt) != record) {
             cloud.commitVerified(recordPath, SyncJson.encodeToString(record).toByteArray())
         }
-        // Maintain a lightweight per-device index so listing is a couple of requests instead of one per record.
-        runCatching {
-            val indexPath = remoteChildPath(root, "records/$deviceId/index.json")
-            val existing = if (cloud.exists(indexPath)) {
-                runCatching { SyncJson.decodeFromString<List<ArchiveRecord>>(cloud.readBytes(indexPath, 4 * 1024 * 1024).toString(Charsets.UTF_8)) }.getOrDefault(emptyList())
-            } else emptyList()
-            val merged = (existing.filterNot { it.deviceId == record.deviceId && it.ruleId == record.ruleId &&
-                it.sourceIdentity == record.sourceIdentity && it.originalName == record.originalName && it.sha256 == record.sha256 } + record)
-                .sortedByDescending { it.archivedAt }.take(2000)
-            cloud.commitVerified(indexPath, SyncJson.encodeToString(merged).toByteArray())
+        if (updateIndex) {
+            // Maintain a lightweight per-device index so listing is a couple of requests instead of one per record.
+            runCatching { cloud.flushDeviceArchiveIndex(root, deviceId, listOf(record)) }
         }
         checkCancellation()
-        if (!deleteAfterVerify) return ArchiveResult(uploaded, false, false, objectPath)
+        if (!deleteAfterVerify) return ArchiveResult(uploaded, false, false, objectPath, record)
         stage("检查本地文件")
-        if (!sourceStillMatches(expected)) return ArchiveResult(uploaded, false, true, objectPath)
+        if (!sourceStillMatches(expected)) return ArchiveResult(uploaded, false, true, objectPath, record)
         checkCancellation()
         stage("清理本地文件")
         check(deleteSource(expected)) { "远端已归档，本地清理失败，稍后重试" }
-        return ArchiveResult(uploaded, true, false, objectPath)
+        return ArchiveResult(uploaded, true, false, objectPath, record)
     }
 }

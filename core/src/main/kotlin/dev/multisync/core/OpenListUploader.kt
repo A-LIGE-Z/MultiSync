@@ -204,10 +204,10 @@ internal class OpenListUploader(
     }
 
     /** Returns false only when the server does not offer multipart upload, so the caller falls back to WebDAV. */
-    fun upload(path: String, file: File, verifyRemote: (FileDigest) -> Unit): Boolean {
+    fun upload(path: String, file: File, expectedDigest: FileDigest? = null, verifyRemote: (FileDigest) -> Unit): Boolean {
         val multipart = supported()
         if (!multipart || file.length() == 0L) return false
-        val expected = digest(file)
+        val expected = expectedDigest?.takeIf { it.size == file.length() } ?: digest(file)
         val started = System.nanoTime()
         var reportedAt = 0L
         var reportedBytes = 0L
@@ -216,9 +216,9 @@ internal class OpenListUploader(
             checkCancellation()
             if ((System.nanoTime() - started) / 1_000_000 >= maxWaitMillis) throw IOException("分片上传等待超时，本地文件已保留，下次检查将尝试恢复")
         }
-        fun pause() {
+        fun pause(millis: Long = pollMillis) {
             deadline()
-            try { Thread.sleep(pollMillis) }
+            try { Thread.sleep(millis.coerceAtLeast(1L)) }
             catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw InterruptedIOException("任务已取消") }
             deadline()
         }
@@ -292,13 +292,21 @@ internal class OpenListUploader(
             try {
                 var failure: Exception? = null
                 var completed: UploadSession? = null
+                var latest: UploadSession? = null
                 for (future in futures) {
-                    try { future.get().takeIf { it.state == "completed" }?.let { completed = it } }
-                    catch (exception: ExecutionException) { failure = failure ?: (exception.cause as? Exception ?: IOException("分片传输失败")) }
+                    try {
+                        val result = future.get()
+                        if (result.state == "completed") completed = result
+                        if (latest == null || result.received_bytes > latest.received_bytes || result.frontier > latest.frontier) {
+                            latest = result
+                        }
+                    } catch (exception: ExecutionException) {
+                        failure = failure ?: (exception.cause as? Exception ?: IOException("分片传输失败"))
+                    }
                 }
                 completed?.let { return it }
                 failure?.let { throw it }
-                return status(current.upload_id)
+                return latest ?: status(current.upload_id)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw InterruptedIOException("任务已取消")
@@ -336,6 +344,7 @@ internal class OpenListUploader(
             var restarts = 0
             var errors = 0
             var waitingLogged = false
+            var waitPolls = 0
             var stalled = 0
             var rebuilt = false
             while (true) {
@@ -372,15 +381,21 @@ internal class OpenListUploader(
                         errors = 0
                     }
                     else -> {
-                        val missing = (0 until snap.total_chunks).filter { !snap.hasChunk(it) }.take(3)
+                        val missing = (0 until snap.total_chunks).filter { !snap.hasChunk(it) }.take(4)
                         val index = missing.firstOrNull()
                         try {
                             snap = if (index == null) {
                                 if (!waitingLogged) { onEvent("等待网盘写入", "所有分片已确认"); waitingLogged = true }
                                 report(expected.size, TransferPhase.WAITING, snap.storage_progress)
-                                pause()
+                                val delayMs = when (waitPolls++) {
+                                    0 -> minOf(pollMillis, 600L)
+                                    1 -> minOf(pollMillis, 1_000L)
+                                    else -> pollMillis
+                                }
+                                pause(delayMs)
                                 status(snap.upload_id)
                             } else {
+                                waitPolls = 0
                                 report(snap.received_bytes, TransferPhase.TRANSFERRING)
                                 if (missing.size > 1) batch(snap, missing) else chunk(snap, index)
                             }

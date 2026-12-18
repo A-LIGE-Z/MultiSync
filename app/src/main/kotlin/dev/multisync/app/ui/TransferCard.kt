@@ -1,5 +1,12 @@
 package dev.multisync.app.ui
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -111,11 +118,20 @@ internal fun TransferCard(
             }
             val size = formatBytes(progress.bytes.toDouble(), locale)
             val total = progress.totalBytes?.let { " / ${formatBytes(it.toDouble(), locale)}" }.orEmpty()
+            val eta = progress.totalBytes?.takeIf { it > progress.bytes && progress.bytesPerSecond > 1.0 }?.let { totalBytes ->
+                formatEta((totalBytes - progress.bytes) / progress.bytesPerSecond)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AppText((if (status == "正在校验") "回读 " else "传输 ") + size + total, Modifier.weight(1f), size = 11.sp, maxLines = 1)
                 if (fraction != null) AppText("${(fraction * 100).roundToInt()}%", size = 11.sp)
-                if (progress.bytesPerSecond > 0) AppText("${formatBytes(progress.bytesPerSecond, locale)}/s", size = 11.sp)
+                if (progress.bytesPerSecond > 0) {
+                    val speedText = "${formatBytes(progress.bytesPerSecond, locale)}/s" + if (eta != null) " · 剩 $eta" else ""
+                    AppText(speedText, size = 11.sp, maxLines = 1)
+                }
             }
+        } else if (state.active && !state.cancelling && state.round?.fraction == null) {
+            Spacer(Modifier.height(8.dp))
+            IndeterminateProgressBar()
         }
         if (state.finishingRestore) {
             Spacer(Modifier.height(6.dp))
@@ -132,8 +148,36 @@ internal fun TransferCard(
 @Composable
 private fun TaskProgressBar(fraction: Float, accent: Boolean) {
     val colors = MiuixTheme.colorScheme
+    val animated by animateFloatAsState(
+        targetValue = fraction.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 180),
+        label = "taskProgress",
+    )
     Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(colors.surfaceContainerHigh)) {
-        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary.copy(alpha = if (accent) 1f else 0.65f)))
+        Box(Modifier.fillMaxWidth(animated).fillMaxHeight().background(colors.primary.copy(alpha = if (accent) 1f else 0.65f)))
+    }
+}
+
+@Composable
+private fun IndeterminateProgressBar() {
+    val colors = MiuixTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "indeterminate")
+    val offset by transition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "indeterminateOffset",
+    )
+    BoxWithConstraints(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(colors.surfaceContainerHigh)) {
+        val barWidth = maxWidth * 0.35f
+        Box(
+            Modifier
+                .offset(x = maxWidth * offset)
+                .width(barWidth)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(2.dp))
+                .background(colors.primary.copy(alpha = 0.72f)),
+        )
     }
 }
 

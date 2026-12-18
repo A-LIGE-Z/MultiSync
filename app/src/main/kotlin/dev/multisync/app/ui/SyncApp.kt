@@ -541,19 +541,22 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
         }
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = if (selectionMode) 140.dp else 156.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            SegmentedControl(
-                items = listOf("本地" to rules.size, "远端" to remoteOnlyApps.size, "备份" to backupGroups.size),
-                selectedIndex = softwareTab,
-                onSelect = { softwareTab = it; selectedPkgs = emptySet() },
-            )
+    Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
+        appsTask?.let { task ->
+            Box(Modifier.fillMaxWidth().padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 2.dp)) {
+                TransferCard(task, cancel = task.cancellationAction(model::cancelAppsSync),
+                    onClick = { openRecords(if (task.direction == TransferDirection.DOWNLOAD) "download" else "upload") })
+            }
         }
-        appsTask?.let { task -> item(key = "active-software-task") {
-            TransferCard(task, cancel = task.cancellationAction(model::cancelAppsSync),
-                onClick = { openRecords(if (task.direction == TransferDirection.DOWNLOAD) "download" else "upload") })
-        } }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, top = 10.dp, end = 16.dp, bottom = if (selectionMode) 140.dp else 156.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                SegmentedControl(
+                    items = listOf("本地" to rules.size, "远端" to remoteOnlyApps.size, "备份" to backupGroups.size),
+                    selectedIndex = softwareTab,
+                    onSelect = { softwareTab = it; selectedPkgs = emptySet() },
+                )
+            }
         if (appsTask == null && latestSoftwareTask != null && softwareTab == 0) {
             item {
                 Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestSoftwareTask.runId) },
@@ -806,6 +809,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 item { UiCard { AppText("文件备份中暂无 APK 安装包", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
             }
         }
+    }
     }
     if (selectionMode) {
         val selRules = rules.filter { it.packageName in selectedPkgs }
@@ -1966,11 +1970,14 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
             .flatMap { name -> val full = folderFull(name); baseFiles.filter { relOf(it).startsWith(full + "/") } }
         return (direct + inFolders).distinctBy { fkey(it) }
     }
-    LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        backupsTask?.let { task -> item(key = "active-backup-task") {
-            TransferCard(task, cancel = task.cancellationAction(model::cancelBackupsSync))
-        } }
+    Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
+        backupsTask?.let { task ->
+            Box(Modifier.fillMaxWidth().padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 2.dp)) {
+                TransferCard(task, cancel = task.cancellationAction(model::cancelBackupsSync))
+            }
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (backupsTask == null && latestBackupTask != null) {
             item {
                 Card(Modifier.fillMaxWidth().clickable { openTaskDetail(latestBackupTask.runId) },
@@ -2119,6 +2126,7 @@ private fun ArchivedFilesPage(model: SyncViewModel, onAddRule: () -> Unit = {}, 
         if (!state.loading && state.error.isBlank() && filesHere.isEmpty() && subFolders.isEmpty()) {
             item { UiCard { AppText(if (folder.isBlank()) "暂无已备份文件" else "此文件夹为空", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
         }
+    }
     }
 }
 

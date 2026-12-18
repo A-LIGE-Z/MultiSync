@@ -166,6 +166,18 @@ class SettingsStore(context: Context) {
         runtimeState.edit().putLong("observed_ver_$packageName", versionCode).apply()
     }
 
+    fun backupFileStamp(key: String): String? =
+        runtimeState.getString("backup_stamp_$key", null)?.takeIf { it.isNotBlank() }
+
+    @Synchronized fun saveBackupFileStamp(key: String, stamp: String) {
+        if (stamp.isBlank()) return
+        runtimeState.edit().putString("backup_stamp_$key", stamp).apply()
+    }
+
+    @Synchronized fun clearBackupFileStamp(key: String) {
+        runtimeState.edit().remove("backup_stamp_$key").apply()
+    }
+
     fun password(): String {
         val encrypted = preferences.getString("password", null) ?: return ""
         return unseal(encrypted)

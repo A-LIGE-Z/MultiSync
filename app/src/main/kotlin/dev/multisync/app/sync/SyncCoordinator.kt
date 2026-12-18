@@ -490,21 +490,49 @@ class SyncCoordinator(private val application: SyncApplication) {
                     }
                 }
                 updateRound(SyncScope.APPS, appRules.size, 0, issues)
-                for ((index, rule) in appRules.withIndex()) {
+                val resolvedRules = appRules.map { rule ->
+                    val label = runCatching {
+                        packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString()
+                    }.getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                    val named = rule.copy(applicationName = label)
+                    val path = appUploadPath(named, settings.softwareUploadPath)
+                    Triple(rule, named.copy(remotePath = path), path)
+                }
+                val activeCatalogRules = resolvedRules.filter { (_, resolved, _) -> resolved.publish || resolved.subscribe }
+                val batchCatalog: RemoteCatalog? = if (activeCatalogRules.isNotEmpty()) {
+                    val allSources = activeCatalogRules.map { (_, _, path) -> path }.filter(String::isNotBlank).distinct()
+                    val allLegacy = activeCatalogRules.flatMap { (orig, _, path) ->
+                        (listOf(orig.remotePath, path) + orig.legacyRemotePaths).filter(String::isNotBlank)
+                    }.distinct()
+                    val batchKey = listOf(apkConnectionKey(settings), "batch", allSources.sorted().joinToString("\u0000"), allLegacy.sorted().joinToString("\u0000"))
+                    val cached = syncVersionRecords[batchKey].orEmpty()
+                    currentFile(SyncScope.APPS, "远端版本", "", stage = "批量读取远端版本")
+                    val scanned = runInterruptible(Dispatchers.IO) {
+                        RemoteVersionCatalog(cloud, parallelism = 6, verifyApkExists = true, previousRecords = cached)
+                            .readSources(allSources, allLegacy) { done, total ->
+                                if (total > 0) updateTransfer(SyncScope.APPS) { cur ->
+                                    if (cur.active && !cur.cancelling) cur.copy(stage = "读取远端版本 $done/$total") else cur
+                                }
+                            }
+                    }
+                    if (scanned.recordCache.size in 1..1024) {
+                        syncVersionRecords[batchKey] = scanned.recordCache
+                        if (syncVersionRecords.size > 16) syncVersionRecords.remove(syncVersionRecords.keys.first())
+                    } else syncVersionRecords.remove(batchKey)
+                    scanned
+                } else null
+                for ((index, triple) in resolvedRules.withIndex()) {
+                    val (rule, resolvedRule, path) = triple
                     currentCoroutineContext().ensureActive()
-                    currentFile(SyncScope.APPS, rule.name, "", stage = "读取软件信息")
+                    currentFile(SyncScope.APPS, rule.name, "", stage = "检查软件版本")
                     try {
                         if (rule.enabled) {
                             stats.softwareChecked.incrementAndGet()
-                            val label = packageInfo(rule.packageName).applicationInfo?.loadLabel(application.packageManager)?.toString().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
-                            val named = rule.copy(applicationName = label)
-                            val path = appUploadPath(named, settings.softwareUploadPath)
-                            val resolvedRule = named.copy(remotePath = path)
                             if (resolvedRule.publish || resolvedRule.subscribe) {
                                 syncApp(resolvedRule, cloud, settings,
                                     listOf(path),
                                     (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank),
-                                    stats, runId)
+                                    stats, runId, preloadedCatalog = batchCatalog)
                             } else if (!resolvedRule.effectiveBackupPrivateData(defaultRule)) {
                                 log(rule.name, "跳过检查", "未开启「发布本机版本」或「订阅远端更新」", runId = runId, scope = SyncScope.APPS)
                             }
@@ -587,12 +615,27 @@ class SyncCoordinator(private val application: SyncApplication) {
     private suspend fun syncBackup(rule: BackupRule, cloud: WebDavClient, deviceId: String, stats: RunStats, runId: Long) {
         val tree = storage.source(rule.sourceTreeUri, rule.deleteAfterVerify)
         val files = runInterruptible(Dispatchers.IO) { collectFiles(tree, rule.recursive) }
+        val remoteIndex = runInterruptible(Dispatchers.IO) {
+            runCatching { cloud.readDeviceArchiveIndex(rule.remotePath, deviceId) }.getOrDefault(emptyList())
+        }
+        val archivedKeys = remoteIndex.filter { it.ruleId == rule.id }
+            .mapTo(HashSet()) { listOf(it.sourceIdentity, it.originalName, it.size, it.sha256) }
+        val newlyArchived = mutableListOf<ArchiveRecord>()
         val waiting = java.util.concurrent.atomic.AtomicInteger(0)
         val completed = java.util.concurrent.atomic.AtomicInteger(0)
+        val skippedUnchanged = java.util.concurrent.atomic.AtomicInteger(0)
         val failures = java.util.concurrent.atomic.AtomicInteger(0)
         files.forEachIndexed { index, pair ->
             try {
-                if (processBackupFile(rule, cloud, deviceId, pair.first, pair.second, index, files.size, waiting, stats, runId)) completed.incrementAndGet()
+                when (processBackupFile(rule, cloud, deviceId, pair.first, pair.second, index, files.size,
+                    waiting, stats, runId, archivedKeys, newlyArchived)) {
+                    BackupFileOutcome.ARCHIVED -> completed.incrementAndGet()
+                    BackupFileOutcome.SKIPPED_UNCHANGED -> {
+                        completed.incrementAndGet()
+                        skippedUnchanged.incrementAndGet()
+                    }
+                    BackupFileOutcome.WAITING -> Unit
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (exception: Exception) {
                 val st = runCatching { pair.first.stat() }.getOrNull()
@@ -601,12 +644,24 @@ class SyncCoordinator(private val application: SyncApplication) {
                 runCatching { dao.addTransfer(TransferRecord(direction = "upload", name = name, size = st?.size ?: 0, status = "failed", detail = rule.remotePath)) }
             }
         }
-        log(rule.name, "扫描完成", "${completed.get()} 个已归档，${waiting.get()} 个等待稳定", runId = runId, scope = SyncScope.BACKUPS)
+        if (newlyArchived.isNotEmpty()) {
+            setStage(SyncScope.BACKUPS, "更新远端索引")
+            runInterruptible(Dispatchers.IO) {
+                runCatching { cloud.flushDeviceArchiveIndex(rule.remotePath, deviceId, newlyArchived, preloadedExisting = remoteIndex) }
+            }
+        }
+        val skippedDetail = if (skippedUnchanged.get() > 0) "（其中 ${skippedUnchanged.get()} 个无变化跳过）" else ""
+        log(rule.name, "扫描完成", "${completed.get()} 个已归档$skippedDetail，${waiting.get()} 个等待稳定", runId = runId, scope = SyncScope.BACKUPS)
         check(failures.get() == 0) { "${failures.get()} 个文件未完成，本地已保留，稍后重试" }
     }
 
-    private suspend fun processBackupFile(rule: BackupRule, cloud: WebDavClient, deviceId: String, source: BackupNode, relativeDir: String,
-                                          index: Int, total: Int, waiting: java.util.concurrent.atomic.AtomicInteger, stats: RunStats, runId: Long): Boolean {
+    private enum class BackupFileOutcome { ARCHIVED, SKIPPED_UNCHANGED, WAITING }
+
+    private suspend fun processBackupFile(
+        rule: BackupRule, cloud: WebDavClient, deviceId: String, source: BackupNode, relativeDir: String,
+        index: Int, total: Int, waiting: java.util.concurrent.atomic.AtomicInteger, stats: RunStats, runId: Long,
+        archivedKeys: Set<List<Any>>, newlyArchived: MutableList<ArchiveRecord>,
+    ): BackupFileOutcome {
         val initial = source.stat()
         val name = initial.name
         val key = "${rule.id}|${source.identity}"
@@ -615,9 +670,19 @@ class SyncCoordinator(private val application: SyncApplication) {
         val size = initial.size
         val modified = initial.modified
         currentFile(SyncScope.BACKUPS, rule.name, name, index + 1, total, stage = "检查文件是否写完")
-        if (size <= 0) return false
+        if (size <= 0) return BackupFileOutcome.WAITING
         stats.filesFound.incrementAndGet()
         if (relativeDir.isNotBlank()) stats.foldersFound.add(rule.id + ":" + relativeDir)
+        if (!rule.deleteAfterVerify) {
+            val savedStamp = application.settings.backupFileStamp(key)
+            val prefix = "$size|$modified|"
+            if (savedStamp != null && savedStamp.startsWith(prefix)) {
+                val savedSha = savedStamp.removePrefix(prefix)
+                if (listOf(source.identity, name, size, savedSha) in archivedKeys) {
+                    return BackupFileOutcome.SKIPPED_UNCHANGED
+                }
+            }
+        }
         if (observed == null || observed.size != size || observed.modified != modified) {
             // A file whose own mtime is already older than the stability window is stable on first sight.
             val stableSince = if (modified > 0 && now - modified >= rule.stableSeconds * 1000L) {
@@ -626,11 +691,11 @@ class SyncCoordinator(private val application: SyncApplication) {
             dao.putObservation(Observation(key, size, modified, stableSince))
             if (now - stableSince < rule.stableSeconds * 1000L) {
                 waiting.incrementAndGet()
-                return false
+                return BackupFileOutcome.WAITING
             }
         } else if (now - observed.stableSince < rule.stableSeconds * 1000) {
             waiting.incrementAndGet()
-            return false
+            return BackupFileOutcome.WAITING
         }
         setStage(SyncScope.BACKUPS, "准备本地副本")
         val snapshot = File.createTempFile("backup-", ".snapshot", application.cacheDir)
@@ -649,10 +714,17 @@ class SyncCoordinator(private val application: SyncApplication) {
                     sourceStillMatches = matches,
                     deleteSource = { expected -> matches(expected) && source.delete() },
                     snapshotDigest = snapshotDigest,
+                    updateIndex = false,
                     stage = { runBlocking { log(rule.name, it, name, runId = runId, scope = SyncScope.BACKUPS) } },
                 )
             }
-            if (result.deleted) dao.deleteObservation(key)
+            if (result.deleted) {
+                dao.deleteObservation(key)
+                application.settings.clearBackupFileStamp(key)
+            } else if (result.record != null) {
+                application.settings.saveBackupFileStamp(key, "$size|$modified|${result.record!!.sha256}")
+            }
+            result.record?.let { newlyArchived.add(it) }
             runCatching { dao.clearFailedTransfer("upload", name) }
             if (result.uploaded) {
                 dao.addTransfer(TransferRecord(direction = "upload", name = name, size = size, status = "success", detail = rule.remotePath))
@@ -661,7 +733,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             }
             log(rule.name, if (result.sourceChanged) "已归档，源文件变化已保留" else "已完成",
                 "$name · ${if (result.uploaded) "新文件已上传" else "内容重复，已跳过上传"} · ${if (result.deleted) "本地已清理" else "本地保留"}", "success", runId = runId, scope = SyncScope.BACKUPS)
-            return true
+            return BackupFileOutcome.ARCHIVED
         } finally { snapshot.delete() }
     }
 
@@ -952,22 +1024,45 @@ class SyncCoordinator(private val application: SyncApplication) {
     ) {
         val versionCode = version(installed)
         val versionName = installed.versionName.orEmpty()
+        val bundleName = apkBundleFileName(applicationName, versionName, versionCode)
         val bundle = File.createTempFile("bundle-", ".apks", application.cacheDir)
         try {
+            currentFile(SyncScope.APPS, rule.name, bundleName, direction = TransferDirection.UPLOAD, category = "软件安装包", stage = "打包分包")
             val hash = runInterruptible(Dispatchers.IO) {
-                java.util.zip.ZipOutputStream(bundle.outputStream().buffered()).use { zip ->
+                val sha = MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                val countingOut = object : java.io.FilterOutputStream(bundle.outputStream().buffered(128 * 1024)) {
+                    override fun write(b: Int) { out.write(b); sha.update(b.toByte()); totalBytes++ }
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        checkCancellation()
+                        out.write(b, off, len)
+                        sha.update(b, off, len)
+                        totalBytes += len
+                    }
+                }
+                // APKs are already ZIP-compressed; NO_COMPRESSION avoids 15-40s of pointless DEFLATE CPU burn.
+                java.util.zip.ZipOutputStream(countingOut).use { zip ->
+                    zip.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+                    val buf = ByteArray(128 * 1024)
                     fun add(file: File, entryName: String) {
                         zip.putNextEntry(java.util.zip.ZipEntry(entryName))
-                        file.inputStream().use { it.copyTo(zip) }
+                        file.inputStream().use { input ->
+                            while (true) {
+                                checkCancellation()
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n > 0) zip.write(buf, 0, n)
+                            }
+                        }
                         zip.closeEntry()
                     }
                     add(File(checkNotNull(installed.applicationInfo?.sourceDir)), "base.apk")
                     splitFiles.forEach { add(it, it.name) }
                 }
-                digest(bundle)
+                FileDigest(sha.digest().joinToString("") { "%02x".format(it) }, totalBytes)
             }
             val apkPath = namedApksPath(root, applicationName, versionName, versionCode)
-            currentFile(SyncScope.APPS, rule.name, apkBundleFileName(applicationName, versionName, versionCode), direction = TransferDirection.UPLOAD, category = "软件安装包")
+            currentFile(SyncScope.APPS, rule.name, bundleName, direction = TransferDirection.UPLOAD, category = "软件安装包", stage = "准备上传")
             val abis = splitFiles.mapNotNull { split ->
                 when {
                     split.name.contains("arm64_v8a") -> "arm64-v8a"
@@ -1006,46 +1101,57 @@ class SyncCoordinator(private val application: SyncApplication) {
         } finally { bundle.delete() }
     }
 
-    private suspend fun syncApp(rule: AppRule, cloud: WebDavClient, connection: Settings, sources: List<String>, legacyPaths: List<String>, stats: RunStats, runId: Long) {
+    private suspend fun syncApp(
+        rule: AppRule, cloud: WebDavClient, connection: Settings, sources: List<String>, legacyPaths: List<String>,
+        stats: RunStats, runId: Long, preloadedCatalog: RemoteCatalog? = null,
+    ) {
         val deviceId = connection.deviceId
         validatePackageName(rule.packageName)
         val root = normalizeRemotePath(rule.remotePath)
         val installed = packageInfo(rule.packageName)
         val applicationName = rule.applicationName.ifBlank { rule.name }
         val exportName = apkFileName(applicationName, installed.versionName.orEmpty(), version(installed))
-        currentFile(SyncScope.APPS, rule.name, "", stage = "读取远端版本与对比")
-        val target = listOf(apkConnectionKey(connection), rule.packageName, sources.sorted().joinToString("\u0000"), legacyPaths.sorted().joinToString("\u0000"))
-        val cached = syncVersionRecords[target].orEmpty()
-        val catalog = runInterruptible(Dispatchers.IO) {
-            RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true, previousRecords = cached).readSources(sources, legacyPaths)
+        val catalog = preloadedCatalog ?: run {
+            currentFile(SyncScope.APPS, rule.name, "", stage = "读取远端版本与对比")
+            val target = listOf(apkConnectionKey(connection), rule.packageName, sources.sorted().joinToString("\u0000"), legacyPaths.sorted().joinToString("\u0000"))
+            val cached = syncVersionRecords[target].orEmpty()
+            val scanned = runInterruptible(Dispatchers.IO) {
+                RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true, previousRecords = cached).readSources(sources, legacyPaths)
+            }
+            if (scanned.recordCache.size in 1..256) {
+                syncVersionRecords[target] = scanned.recordCache
+                if (syncVersionRecords.size > 16) syncVersionRecords.remove(syncVersionRecords.keys.first())
+            } else syncVersionRecords.remove(target)
+            scanned
         }
-        if (catalog.recordCache.size in 1..256) {
-            syncVersionRecords[target] = catalog.recordCache
-            if (syncVersionRecords.size > 16) syncVersionRecords.remove(syncVersionRecords.keys.first())
-        } else syncVersionRecords.remove(target)
         if (rule.publish) {
             val splitFiles = installed.applicationInfo?.splitSourceDirs.orEmpty().map(::File).filter { it.isFile }
+            val matchingReleases = catalog.versions.filter { it.release.packageName == rule.packageName }
+            val installedVersion = version(installed)
             if (splitFiles.isEmpty()) {
-            val remoteMaxVersion = catalog.versions.filter { it.release.packageName == rule.packageName }.maxOfOrNull { it.release.versionCode }
-            if (remoteMaxVersion != null && remoteMaxVersion >= version(installed)) {
-                log(rule.name, "跳过上传", "远端已有版本 ${remoteMaxVersion} ≥ 本地 ${version(installed)}，无需上传", runId = runId, scope = SyncScope.APPS)
+            val remoteMaxVersion = matchingReleases.maxOfOrNull { it.release.versionCode }
+            if (remoteMaxVersion != null && remoteMaxVersion >= installedVersion) {
+                log(rule.name, "跳过上传", "远端已有版本 $remoteMaxVersion ≥ 本地 $installedVersion，无需上传", runId = runId, scope = SyncScope.APPS)
             } else {
                 val originalApk = File(checkNotNull(installed.applicationInfo?.sourceDir))
                 currentFile(SyncScope.APPS, rule.name, exportName, stage = "准备本地副本")
-                val temporary = runInterruptible(Dispatchers.IO) {
+                val (temporary, hash) = runInterruptible(Dispatchers.IO) {
                     check(StatFs(application.cacheDir.path).availableBytes > originalApk.length() + 32L * 1024 * 1024) { "APK 暂存空间不足" }
                     val temp = File.createTempFile("export-", ".apk", application.cacheDir)
-                    try { originalApk.inputStream().use { input -> temp.outputStream().use { output -> copyStream(input, output) } } }
-                    catch (error: Throwable) { temp.delete(); throw error }
-                    temp
+                    try {
+                        // Copy and compute SHA-256 in a single pass instead of reading the APK twice.
+                        val computed = originalApk.inputStream().use { input ->
+                            temp.outputStream().buffered(128 * 1024).use { output -> copyAndDigest(input, output) }
+                        }
+                        temp to computed
+                    } catch (error: Throwable) { temp.delete(); throw error }
                 }
                 try {
                     runInterruptible(Dispatchers.IO) {
-                        check(version(packageInfo(rule.packageName)) == version(installed)) { "提取期间软件发生更新，稍后重试" }
+                        check(version(packageInfo(rule.packageName)) == installedVersion) { "提取期间软件发生更新，稍后重试" }
                         val copied = archiveInfo(temporary) ?: error("提取的 APK 无法解析")
-                        check(copied.packageName == rule.packageName && version(copied) == version(installed) && signers(copied) == signers(installed)) { "提取的 APK 身份校验失败" }
-                        val hash = digest(temporary)
-                        val apkPath = namedApkPath(root, applicationName, installed.versionName.orEmpty(), version(installed))
+                        check(copied.packageName == rule.packageName && version(copied) == installedVersion && signers(copied) == signers(installed)) { "提取的 APK 身份校验失败" }
+                        val apkPath = namedApkPath(root, applicationName, installed.versionName.orEmpty(), installedVersion)
                         val recordPath = "$root/releases/${version(installed)}-${hash.sha256}-$deviceId.json"
                         val legacyExportName = "${rule.packageName}-${version(installed)}-${hash.sha256}.apk"
                         val oldNamedExport = "${applicationFolderName(applicationName)}.apk"
@@ -1100,7 +1206,15 @@ class SyncCoordinator(private val application: SyncApplication) {
                 } finally { temporary.delete() }
             }
             } else {
-                publishSplitBundle(rule, cloud, root, installed, applicationName, splitFiles, deviceId, runId, stats)
+                val remoteHigher = matchingReleases.any { it.release.versionCode > installedVersion }
+                val remoteSameBundle = matchingReleases.any {
+                    it.release.versionCode == installedVersion && isApkBundlePath(it.release.apkPath)
+                }
+                if (remoteHigher || remoteSameBundle) {
+                    log(rule.name, "跳过上传", "远端已有版本 ≥ 本地 $installedVersion，无需重新打包上传", runId = runId, scope = SyncScope.APPS)
+                } else {
+                    publishSplitBundle(rule, cloud, root, installed, applicationName, splitFiles, deviceId, runId, stats)
+                }
             }
         }
         setStage(SyncScope.APPS, "检查更新")
