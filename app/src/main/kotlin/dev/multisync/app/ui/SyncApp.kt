@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.border
@@ -36,6 +37,10 @@ import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SwapVerticalCircle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -132,7 +137,9 @@ fun SyncApp(model: SyncViewModel) {
     val appContext = LocalContext.current
     val dark = settings.theme == "dark" || (settings.theme == "system" && isSystemInDarkTheme())
     val labels = listOf("软件", "文件备份", "记录", "设置")
-    val icons = listOf(Icons.Outlined.Apps, Icons.Outlined.Folder, Icons.Outlined.SwapVert, Icons.Outlined.Settings)
+    val selectedIcons = listOf(Icons.Rounded.GridView, Icons.Rounded.FolderCopy, Icons.Rounded.SwapVerticalCircle, Icons.Rounded.Settings)
+    val unselectedIcons = listOf(Icons.Outlined.GridView, Icons.Outlined.FolderCopy, Icons.Outlined.SwapVerticalCircle, Icons.Outlined.Settings)
+    var hideFab by remember { mutableStateOf(false) }
     fun closeDetail() {
         detail = when {
             detail == "version" -> if (versionFromSoftware) "" else "versions"
@@ -230,12 +237,16 @@ fun SyncApp(model: SyncViewModel) {
                     }
                 },
                 bottomBar = { if (!wide && detail.isEmpty() && !WindowInsets.isImeVisible) NavigationBar {
-                    labels.forEachIndexed { index, label -> NavigationBarItem(tab == index, { tab = index }, icons[index], label) }
+                    labels.forEachIndexed { index, label ->
+                        NavigationBarItem(tab == index, { tab = index; hideFab = false }, if (tab == index) selectedIcons[index] else unselectedIcons[index], label)
+                    }
                 } },
             ) { padding ->
                 Row(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
                     if (wide && detail.isEmpty()) NavigationRail(Modifier.fillMaxHeight(), defaultWindowInsetsPadding = false) {
-                        labels.forEachIndexed { index, label -> NavigationRailItem(tab == index, { tab = index }, icons[index], label) }
+                        labels.forEachIndexed { index, label ->
+                            NavigationRailItem(tab == index, { tab = index; hideFab = false }, if (tab == index) selectedIcons[index] else unselectedIcons[index], label)
+                        }
                     }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
                         if (message.isNotBlank()) UiCard(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), PaddingValues(10.dp)) {
@@ -271,14 +282,14 @@ fun SyncApp(model: SyncViewModel) {
                                     else -> when (tab) {
                                         0 -> SoftwarePage(apps, model, { detail = "picker" },
                                             { comparedPackage = it; versionFromSoftware = true; detail = "version" },
-                                            { section -> recordsTab = section; tab = 2; detail = "" }, { model.uploadLocalApk(it) }, { appPayload = SyncJson.encodeToString(it); detail = "app" }, { id -> taskRunId = id; detail = "taskLogs" }, { rule -> privateDataRuleId = rule.id; detail = "private-data" }, { groupKey -> backupApkGroupKey = groupKey; detail = "backup-version" })
+                                            { section -> recordsTab = section; tab = 2; detail = "" }, { model.uploadLocalApk(it) }, { appPayload = SyncJson.encodeToString(it); detail = "app" }, { id -> taskRunId = id; detail = "taskLogs" }, { rule -> privateDataRuleId = rule.id; detail = "private-data" }, { groupKey -> backupApkGroupKey = groupKey; detail = "backup-version" }, { hideFab = it })
                                         1 -> ArchivedFilesPage(model, { newBackup() }, { detail = "backupRules" }, { backupPayload = SyncJson.encodeToString(it); detail = "backup" }, { id -> taskRunId = id; detail = "taskLogs" })
                                         2 -> TransfersPage(model, recordsTab) { recordsTab = it }
                                         3 -> SettingsHub(settings, root, model) { detail = it }
                                     }
                                 }
                             }
-                            if (detail.isEmpty() && (tab == 0 || tab == 1)) {
+                            if (detail.isEmpty() && !hideFab && (tab == 0 || tab == 1)) {
                                 ScopeTaskButton(model, if (tab == 0) SyncScope.APPS else SyncScope.BACKUPS,
                                     Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 86.dp))
                                 Box(Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 20.dp).size(54.dp)
@@ -342,7 +353,8 @@ private fun EmptyCard(title: String, description: String, icon: ImageVector, act
 @Composable
 private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> Unit,
     viewVersion: (String) -> Unit, openRecords: (String) -> Unit, uploadLocal: (AppRule) -> Unit, editRule: (AppRule) -> Unit,
-    openTaskDetail: (Long) -> Unit = {}, openPrivateData: (AppRule) -> Unit = {}, openBackupVersion: (String) -> Unit = {}) {
+    openTaskDetail: (Long) -> Unit = {}, openPrivateData: (AppRule) -> Unit = {}, openBackupVersion: (String) -> Unit = {},
+    onSelectionModeChange: (Boolean) -> Unit = {}) {
     val state by model.remoteVersions.collectAsStateWithLifecycle()
     val settings by model.settings.collectAsStateWithLifecycle()
     val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
@@ -356,8 +368,11 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
     val logs by model.logs.collectAsStateWithLifecycle()
     val latestSoftwareTask = remember(logs) { logs.firstOrNull { it.stage == "本轮汇总" && it.ruleName == "软件检查" } }
     var softwareTab by rememberSaveable { mutableIntStateOf(0) }
+    var statusFilter by rememberSaveable { mutableStateOf("all") }
     var selectedPkgs by remember { mutableStateOf<Set<String>>(emptySet()) }
     val selectionMode = softwareTab == 0 && selectedPkgs.isNotEmpty()
+    LaunchedEffect(selectionMode) { onSelectionModeChange(selectionMode) }
+    DisposableEffect(Unit) { onDispose { onSelectionModeChange(false) } }
     fun togglePkg(pkg: String) { selectedPkgs = if (pkg in selectedPkgs) selectedPkgs - pkg else selectedPkgs + pkg }
     BackHandler(enabled = selectionMode) { selectedPkgs = emptySet() }
     val orderedRules = remember(rules, state.comparisons) {
@@ -370,6 +385,28 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 VersionRelation.NO_REMOTE -> 3
                 null -> 4
             }
+        }
+    }
+    fun ruleCategory(rule: AppRule): String {
+        val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
+        val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
+        val remoteMissing = cmp?.latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
+        return when {
+            cmp?.relation == VersionRelation.REMOTE_NEWER -> "update"
+            cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) -> "upload"
+            cmp?.relation == VersionRelation.SAME -> "synced"
+            else -> "other"
+        }
+    }
+    val updateCount = remember(orderedRules, state, installed) { orderedRules.count { ruleCategory(it) == "update" } }
+    val uploadCount = remember(orderedRules, state, installed) { orderedRules.count { ruleCategory(it) == "upload" } }
+    val syncedCount = remember(orderedRules, state, installed) { orderedRules.count { ruleCategory(it) == "synced" } }
+    val filteredRules = remember(orderedRules, statusFilter, state, installed) {
+        when (statusFilter) {
+            "update" -> orderedRules.filter { ruleCategory(it) == "update" }
+            "upload" -> orderedRules.filter { ruleCategory(it) == "upload" }
+            "synced" -> orderedRules.filter { ruleCategory(it) == "synced" }
+            else -> orderedRules
         }
     }
     val installedPackages = remember(installed) { installed.map { it.packageName }.toSet() }
@@ -411,14 +448,15 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
             if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = false, silent = true)
         }
     }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 156.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = if (selectionMode) 140.dp else 156.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionButton("本地软件", { softwareTab = 0; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 0, compact = true)
-                ActionButton("远端软件", { softwareTab = 1; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 1, compact = true)
-                ActionButton("备份软件", { softwareTab = 2; selectedPkgs = emptySet() }, Modifier.weight(1f).height(40.dp), primary = softwareTab == 2, compact = true)
-            }
+            SegmentedControl(
+                items = listOf("本地" to rules.size, "远端" to remoteOnlyApps.size, "备份" to backupGroups.size),
+                selectedIndex = softwareTab,
+                onSelect = { softwareTab = it; selectedPkgs = emptySet() },
+            )
         }
         appsTask?.let { task -> item(key = "active-software-task") {
             TransferCard(task, cancel = task.cancellationAction(model::cancelAppsSync),
@@ -438,85 +476,114 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
             }
         }
         if (softwareTab == 0) {
-            if (selectionMode) {
-                item {
-                    UiCard(padding = PaddingValues(10.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AppText("已选 ${selectedPkgs.size}", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
-                            val allSel = rules.isNotEmpty() && selectedPkgs.size >= rules.size
-                            ActionButton(if (allSel) "取消全选" else "全选", {
-                                selectedPkgs = if (allSel) emptySet() else rules.map { it.packageName }.toSet()
-                            }, compact = true, primary = false)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val selRules = rules.filter { it.packageName in selectedPkgs }
-                            ActionButton("上传选中(${selectedPkgs.size})", { selectedPkgs = emptySet(); model.uploadSelectedApks(selRules) }, Modifier.weight(1f), compact = true)
-                            ActionButton("下载选中(${selectedPkgs.size})", {
-                                val lats = selRules.mapNotNull { r -> state.comparisons.firstOrNull { it.local.packageName == r.packageName }?.latest }
-                                selectedPkgs = emptySet(); model.downloadSelectedApks(lats)
-                            }, Modifier.weight(1f), compact = true, primary = false)
-                        }
-                    }
-                }
-            }
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppText(if (state.loading) "正在读取远端 ${state.completedDirectories}/${state.totalDirectories}"
-                        else if (state.checkedAt > 0) "${formatTime(state.checkedAt, locale)} 检查" else "点击刷新读取版本",
+                        else if (state.checkedAt > 0) "${formatTime(state.checkedAt, locale)} 检查 · ${rules.size} 条规则" else "点击刷新读取远端版本",
                         Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                    ActionButton("刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
+                    PillActionButton(if (state.loading) "读取中…" else "刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
+                }
+            }
+            if (rules.isNotEmpty()) {
+                item {
+                    FilterChipRow(
+                        chips = listOf(
+                            Triple("all", "全部", rules.size),
+                            Triple("update", "可更新", updateCount),
+                            Triple("upload", "待上传", uploadCount),
+                            Triple("synced", "已最新", syncedCount),
+                        ),
+                        selectedKey = statusFilter,
+                        onSelect = { statusFilter = it },
+                    )
                 }
             }
             if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
             if (rules.isEmpty()) {
-                item { EmptyCard("添加要同步的软件", "选择已安装应用，设置发布或订阅。", Icons.Outlined.Apps, "选择软件", add) }
+                item { EmptyCard("添加要同步的软件", "选择已安装应用，设置发布或订阅。", Icons.Outlined.GridView, "选择软件", add) }
+            } else if (filteredRules.isEmpty()) {
+                item {
+                    UiCard {
+                        AppText("当前筛选条件下暂无软件", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    }
+                }
             } else {
-                item { SectionLabel("${rules.size} 个本地软件规则") }
-                items(orderedRules, key = { it.id }) { rule ->
-                    Card(Modifier.fillMaxWidth().combinedClickable(
-                        onClick = { if (selectionMode) togglePkg(rule.packageName) },
-                        onLongClick = { selectedPkgs = selectedPkgs + rule.packageName }),
-                        insideMargin = PaddingValues(14.dp), cornerRadius = 18.dp) {
-                        if (selectionMode) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(if (rule.packageName in selectedPkgs) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked, null,
-                                    Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
-                                AppText(if (rule.packageName in selectedPkgs) "已选择" else "点击选择", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                items(filteredRules, key = { it.id }) { rule ->
+                    val isSelected = selectionMode && rule.packageName in selectedPkgs
+                    val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
+                    val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
+                    val latest = cmp?.latest
+                    val remoteMissing = latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
+                    val hasPrivateData = rule.effectiveBackupPrivateData(defaultAppRule) || rule.packageName in state.privateDataPackages
+                    val (badgeText, badgeColor) = when {
+                        cmp?.relation == VersionRelation.REMOTE_NEWER && cmp.compatibleUpdate != null -> "可更新" to MiuixTheme.colorScheme.primary
+                        cmp?.relation == VersionRelation.REMOTE_NEWER -> "有新版" to StatusRed
+                        cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) -> "待上传" to StatusAmber
+                        cmp?.relation == VersionRelation.SAME -> "已最新" to StatusGreen
+                        else -> "" to MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    }
+                    val localVer = localInstalled?.let { it.versionName.ifBlank { it.versionCode.toString() } }
+                    val remoteVer = latest?.release?.let { it.versionName.ifBlank { it.versionCode.toString() } }
+                    val versionLine = when {
+                        localVer != null && remoteVer != null && cmp.relation == VersionRelation.SAME -> "v$localVer"
+                        localVer != null && remoteVer != null -> "v$localVer → v$remoteVer"
+                        localVer != null -> "本机 v$localVer"
+                        remoteVer != null -> "远端 v$remoteVer"
+                        else -> "未安装"
+                    }
+                    val cardModifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (isSelected) Modifier.border(1.5.dp, MiuixTheme.colorScheme.primary, RoundedCornerShape(18.dp))
+                            else Modifier,
+                        )
+                        .combinedClickable(
+                            onClick = { if (selectionMode) togglePkg(rule.packageName) else viewVersion(rule.packageName) },
+                            onLongClick = { selectedPkgs = selectedPkgs + rule.packageName },
+                        )
+                    Card(cardModifier, insideMargin = PaddingValues(12.dp), cornerRadius = 18.dp) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (selectionMode) {
+                                Icon(
+                                    if (isSelected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                    null,
+                                    Modifier.size(22.dp),
+                                    tint = if (isSelected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
                             }
-                            Spacer(Modifier.height(6.dp))
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Box(Modifier.clip(RoundedCornerShape(12.dp)).clickable { editRule(rule) }) {
-                                ApplicationIcon(model, rule.packageName, rule.name, 40.dp)
+                            Box(Modifier.clip(RoundedCornerShape(12.dp)).clickable { if (selectionMode) togglePkg(rule.packageName) else editRule(rule) }) {
+                                ApplicationIcon(model, rule.packageName, rule.name, 42.dp)
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                AppText(rule.name, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
-                                AppText(rule.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                            }
-                            if (rule.effectiveBackupPrivateData(defaultAppRule) || rule.packageName in state.privateDataPackages) {
-                                IconButton(onClick = { openPrivateData(rule) }) {
-                                    Icon(Icons.Outlined.Folder, "私有目录文件", Modifier.size(22.dp), tint = MiuixTheme.colorScheme.primary)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AppText(rule.name, Modifier.weight(1f, fill = false), size = 15.sp, weight = FontWeight.SemiBold, maxLines = 1)
+                                    if (badgeText.isNotBlank()) StatusPill(badgeText, badgeColor)
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AppText(versionLine, size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
+                                    if (hasPrivateData) {
+                                        AppText("· 私有数据", size = 11.sp, color = MiuixTheme.colorScheme.primary, maxLines = 1)
+                                    }
                                 }
                             }
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
-                        val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
-                        val latest = cmp?.latest
-                        val remoteMissing = latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
-                        AppVersionSummary(state, cmp, localInstalled)
-                        Spacer(Modifier.height(10.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionButton("版本详情", { viewVersion(rule.packageName) }, Modifier.weight(1f), primary = false, compact = true)
-                            when {
-                                cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) ->
-                                    if (rule.packageName in uploading) ActionButton("上传中", { openRecords("upload") }, Modifier.weight(1f), compact = true)
-                                    else ActionButton("上传本地安装包", { uploadLocal(rule) }, Modifier.weight(1f), compact = true)
-                                latest != null ->
-                                    if (downloads[rule.packageName]?.active == true) ActionButton("下载中", { openRecords("download") }, Modifier.weight(1f), compact = true)
-                                    else ActionButton("下载远端安装包", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, Modifier.weight(1f), compact = true)
-                                else -> Unit
+                            if (!selectionMode) {
+                                if (hasPrivateData) {
+                                    IconButton(onClick = { openPrivateData(rule) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Outlined.Folder, "私有目录文件", Modifier.size(20.dp), tint = MiuixTheme.colorScheme.primary)
+                                    }
+                                }
+                                when {
+                                    cmp?.relation == VersionRelation.LOCAL_NEWER || (localInstalled != null && remoteMissing) ->
+                                        if (rule.packageName in uploading) PillActionButton("上传中", { openRecords("upload") }, tint = MiuixTheme.colorScheme.primary)
+                                        else PillActionButton("上传", { uploadLocal(rule) }, tint = StatusAmber)
+                                    cmp?.relation == VersionRelation.REMOTE_NEWER && latest != null ->
+                                        if (downloads[rule.packageName]?.active == true) PillActionButton("下载中", { openRecords("download") }, tint = MiuixTheme.colorScheme.primary)
+                                        else PillActionButton("更新", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, primary = true)
+                                    latest != null ->
+                                        if (downloads[rule.packageName]?.active == true) PillActionButton("下载中", { openRecords("download") }, tint = MiuixTheme.colorScheme.primary)
+                                        else PillActionButton("详情", { viewVersion(rule.packageName) }, primary = false)
+                                    else -> PillActionButton("设置", { editRule(rule) }, primary = false)
+                                }
                             }
                         }
                     }
@@ -529,7 +596,7 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                         else if (state.checkedAt > 0) "共 ${remoteOnlyApps.size} 个远端软件 · ${formatTime(state.checkedAt, locale)} 检查"
                         else "点击刷新读取其他设备上传的软件",
                         Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                    ActionButton("刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
+                    PillActionButton(if (state.loading) "读取中…" else "刷新", { model.loadRemoteVersions(force = true) }, primary = false, enabled = !state.loading)
                 }
             }
             if (state.error.isNotBlank()) item { UiCard { AppText(state.error, size = 12.sp, maxLines = 4) } }
@@ -543,34 +610,28 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                     }
                 }
             } else if (remoteOnlyApps.isNotEmpty()) {
-                item { SectionLabel("${remoteOnlyApps.size} 个远端软件（本机未安装）") }
                 items(remoteOnlyApps, key = { it.first.release.packageName }) { (latest, versionCount) ->
                     val rel = latest.release
                     val publisher = rel.publisherName.ifBlank { if (rel.publisherId == settings.deviceId) settings.deviceName.ifBlank { "本机" } else "其他设备" }
                     Card(
                         Modifier.fillMaxWidth().clickable { viewVersion(rel.packageName) },
-                        insideMargin = PaddingValues(14.dp),
+                        insideMargin = PaddingValues(12.dp),
                         cornerRadius = 18.dp,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            ApplicationIcon(model, rel.packageName, rel.label.ifBlank { rel.packageName }, 40.dp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ApplicationIcon(model, rel.packageName, rel.label.ifBlank { rel.packageName }, 42.dp)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                AppText(rel.label.ifBlank { rel.packageName }, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
-                                AppText(rel.packageName, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AppText(rel.label.ifBlank { rel.packageName }, Modifier.weight(1f, fill = false), size = 15.sp, weight = FontWeight.SemiBold, maxLines = 1)
+                                    if (versionCount > 1) StatusPill("${versionCount}版本", MiuixTheme.colorScheme.primary)
+                                }
+                                AppText("v${rel.versionName.ifBlank { rel.versionCode.toString() }} · ${fmtBytes(rel.size, locale)} · $publisher",
+                                    size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 1)
                             }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        AppText("远端最新：${versionLabel(rel.versionName, rel.versionCode)} · ${fmtBytes(rel.size, locale)}", size = 12.sp, maxLines = 2)
-                        Spacer(Modifier.height(3.dp))
-                        AppText("上传设备：$publisher · ${formatTime(rel.publishedAt, locale)}${if (versionCount > 1) " · 共 $versionCount 个版本" else ""}",
-                            size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                        Spacer(Modifier.height(10.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionButton("版本详情", { viewVersion(rel.packageName) }, Modifier.weight(1f), primary = false, compact = true)
                             if (downloads[rel.packageName]?.active == true) {
-                                ActionButton("下载中", { openRecords("download") }, Modifier.weight(1f), compact = true)
+                                PillActionButton("下载中", { openRecords("download") }, tint = MiuixTheme.colorScheme.primary)
                             } else {
-                                ActionButton("下载远端安装包", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, Modifier.weight(1f), compact = true)
+                                PillActionButton("下载", { model.requestApkDownload(latest) { name -> destination.launch(name) } }, primary = true)
                             }
                         }
                     }
@@ -581,10 +642,10 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppText(
                         if (archivedState.loading) "正在读取文件备份中的安装包…"
-                        else "共 ${backupGroups.size} 个软件 · 本地 ${backupApks.size} 个 · 远端 ${remoteBackupApks.size} 个",
+                        else "共 ${backupGroups.size} 个软件 · 本地 ${backupApks.size} · 远端 ${remoteBackupApks.size}",
                         Modifier.weight(1f), size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2,
                     )
-                    ActionButton("刷新", {
+                    PillActionButton(if (archivedState.loading) "读取中…" else "刷新", {
                         model.scanBackupApks(force = true)
                         if (settings.baseUrl.isNotBlank()) model.loadArchivedFiles(force = true)
                     }, primary = false, enabled = !archivedState.loading)
@@ -592,7 +653,6 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
             }
             if (archivedState.error.isNotBlank()) item { UiCard { AppText(archivedState.error, size = 12.sp, maxLines = 4) } }
             if (backupGroups.isNotEmpty()) {
-                item { SectionLabel("${backupGroups.size} 个备份文件中的软件") }
                 items(backupGroups, key = { it.groupKey }) { group ->
                     val latest = group.items.first()
                     val latestRemote = latest.remoteFile
@@ -602,59 +662,48 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                     val localCount = group.items.count { it.localApk != null }
                     val remoteCount = group.items.count { it.remoteFile != null }
                     val sourceSummary = buildList {
-                        if (localCount > 0) add("本地 $localCount 个")
-                        if (remoteCount > 0) add("远端 $remoteCount 个")
-                        if (group.items.size > 1) add("共 ${group.items.size} 个版本")
+                        if (localCount > 0) add("本地 $localCount")
+                        if (remoteCount > 0) add("远端 $remoteCount")
                     }.joinToString(" · ")
                     Card(
                         Modifier.fillMaxWidth().clickable { openBackupVersion(group.groupKey) },
-                        insideMargin = PaddingValues(14.dp),
+                        insideMargin = PaddingValues(12.dp),
                         cornerRadius = 18.dp,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            ApplicationIcon(model, group.packageName, group.displayName, 40.dp, apkPath = group.iconApkPath)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ApplicationIcon(model, group.packageName, group.displayName, 42.dp, apkPath = group.iconApkPath)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                AppText(group.displayName, size = 15.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AppText(group.displayName, Modifier.weight(1f, fill = false), size = 15.sp, weight = FontWeight.SemiBold, maxLines = 1)
+                                    if (group.items.size > 1) StatusPill("${group.items.size}版", MiuixTheme.colorScheme.primary)
+                                }
                                 AppText(
-                                    group.packageName.ifBlank { latest.fileName },
-                                    size = 11.sp,
+                                    "${latest.versionLabel.ifBlank { latest.fileName }} · ${fmtBytes(latest.size, locale)}${if (sourceSummary.isNotBlank()) " · $sourceSummary" else ""}",
+                                    size = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                 )
+                                if (latestDl?.status == "下载失败" && latestDl.error.isNotBlank()) {
+                                    AppText(latestDl.error, size = 11.sp, color = StatusRed, maxLines = 1)
+                                }
                             }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        AppText(
-                            "最新：${latest.versionLabel.ifBlank { latest.fileName }} · ${fmtBytes(latest.size, locale)}",
-                            size = 12.sp,
-                            maxLines = 2,
-                        )
-                        if (sourceSummary.isNotBlank()) {
-                            Spacer(Modifier.height(3.dp))
-                            AppText(sourceSummary, size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                        }
-                        if (latestDl?.status == "下载失败" && latestDl.error.isNotBlank()) {
-                            Spacer(Modifier.height(3.dp))
-                            AppText(latestDl.error, size = 11.sp, color = Color(0xFFD95454), maxLines = 2)
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionButton("版本详情", { openBackupVersion(group.groupKey) }, Modifier.weight(1f), primary = false, compact = true)
                             if (latest.localApk != null) {
-                                ActionButton("安装", { model.installLocalApk(latest.localApk.path) }, Modifier.weight(1f), compact = true)
+                                PillActionButton("安装", { model.installLocalApk(latest.localApk.path) }, primary = true)
                             } else if (latestRemote != null) {
                                 val saved = latestDl?.savedPath.orEmpty()
                                 if (saved.isNotBlank()) {
-                                    ActionButton(if (saved.endsWith(".apks", true)) "安装 .apks" else "安装",
+                                    PillActionButton(
+                                        if (saved.endsWith(".apks", true)) "装分包" else "安装",
                                         { if (saved.endsWith(".apks", true)) model.installApksBundle(saved) else model.installLocalApk(saved) },
-                                        Modifier.weight(1f), compact = true)
+                                        primary = true,
+                                    )
                                 } else {
                                     val btnLabel = when {
                                         latestDl?.active == true -> if (latestDl.total > 0) "${(latestDl.done * 100 / latestDl.total)}%" else "下载中"
-                                        latestDl?.status == "已下载" -> "重新下载"
+                                        latestDl?.status == "已下载" -> "重下"
                                         else -> "下载"
                                     }
-                                    ActionButton(btnLabel, { model.downloadArchivedFile(latestRemote) }, Modifier.weight(1f), compact = true, primary = !(latestDl?.active == true))
+                                    PillActionButton(btnLabel, { model.downloadArchivedFile(latestRemote) }, primary = latestDl?.active != true)
                                 }
                             }
                         }
@@ -665,6 +714,26 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
                 item { UiCard { AppText("文件备份中暂无 APK 安装包", size = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary) } }
             }
         }
+    }
+    if (selectionMode) {
+        val selRules = rules.filter { it.packageName in selectedPkgs }
+        val allSel = filteredRules.isNotEmpty() && filteredRules.all { it.packageName in selectedPkgs }
+        FloatingSelectionBar(
+            selectedCount = selectedPkgs.size,
+            allSelected = allSel,
+            onToggleAll = {
+                selectedPkgs = if (allSel) emptySet() else filteredRules.map { it.packageName }.toSet()
+            },
+            onCancel = { selectedPkgs = emptySet() },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            ActionButton("上传选中(${selectedPkgs.size})", { selectedPkgs = emptySet(); model.uploadSelectedApks(selRules) }, Modifier.weight(1f), compact = true)
+            ActionButton("下载选中(${selectedPkgs.size})", {
+                val lats = selRules.mapNotNull { r -> state.comparisons.firstOrNull { it.local.packageName == r.packageName }?.latest }
+                selectedPkgs = emptySet(); model.downloadSelectedApks(lats)
+            }, Modifier.weight(1f), compact = true, primary = false)
+        }
+    }
     }
 }
 
@@ -1026,9 +1095,10 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
     }
     BackHandler(enabled = selectionMode) { selectedRecordIds = emptySet() }
 
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
         Modifier.widthIn(max = 680.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = if (selectionMode) 140.dp else 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (recordMsg.isNotBlank()) item {
@@ -1040,12 +1110,13 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             }
         }
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val dlTabLabel = if (activeDownloadCount > 0) "下载 · ${activeDownloadCount}进行中" else "下载 (${downloadRecords.size})"
-                val ulTabLabel = if (activeUploadCount > 0) "上传 · ${activeUploadCount}进行中" else "上传 (${uploadRecords.size})"
-                ActionButton(dlTabLabel, { selectedRecordIds = emptySet(); onRecordsTab("download") }, Modifier.weight(1f).height(40.dp), primary = recordTab == "download", compact = true)
-                ActionButton(ulTabLabel, { selectedRecordIds = emptySet(); onRecordsTab("upload") }, Modifier.weight(1f).height(40.dp), primary = recordTab == "upload", compact = true)
-            }
+            val dlLabel = if (activeDownloadCount > 0) "下载 · ${activeDownloadCount}进行中" else "下载"
+            val ulLabel = if (activeUploadCount > 0) "上传 · ${activeUploadCount}进行中" else "上传"
+            SegmentedControl(
+                items = listOf(dlLabel to downloadRecords.size, ulLabel to uploadRecords.size),
+                selectedIndex = if (recordTab == "download") 0 else 1,
+                onSelect = { idx -> selectedRecordIds = emptySet(); onRecordsTab(if (idx == 0) "download" else "upload") },
+            )
         }
         if (recordTab == "download" && activeDownloadCount > 0) {
             item { SectionLabel("进行中的下载（$activeDownloadCount）") }
@@ -1114,36 +1185,6 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
             }
         }
         if (showCompleted) {
-            if (selectionMode) {
-                val chosen = currentRecords.filter { it.id in validSelectedIds }
-                val allSelected = currentRecords.isNotEmpty() && validSelectedIds.size >= currentRecords.size
-                item {
-                    UiCard(padding = PaddingValues(10.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AppText("已选 ${chosen.size} 条记录", Modifier.weight(1f), size = 12.sp, weight = FontWeight.Medium)
-                            ActionButton(if (allSelected) "取消全选" else "全选", {
-                                selectedRecordIds = if (allSelected) emptySet() else currentRecords.map { it.id }.toSet()
-                            }, compact = true, primary = false)
-                            ActionButton("取消", { selectedRecordIds = emptySet() }, compact = true, primary = false)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        if (recordTab == "download") {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ActionButton("仅删记录", {
-                                    model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
-                                    selectedRecordIds = emptySet()
-                                }, Modifier.weight(1f).height(40.dp), compact = true, primary = false)
-                                ActionButton("删除记录和文件", { pendingDeleteDownloads = chosen }, Modifier.weight(1f).height(40.dp), compact = true)
-                            }
-                        } else {
-                            ActionButton("删除选中记录（保留远端文件）", {
-                                model.deleteUploadRecords(chosen)
-                                selectedRecordIds = emptySet()
-                            }, Modifier.fillMaxWidth().height(40.dp), compact = true)
-                        }
-                    }
-                }
-            }
             if (currentRecords.isEmpty()) {
                 item {
                     UiCard {
@@ -1200,6 +1241,33 @@ private fun TransfersPage(model: SyncViewModel, recordsTab: String, onRecordsTab
                 }
             }
         }
+    }
+    if (selectionMode) {
+        val chosen = currentRecords.filter { it.id in validSelectedIds }
+        val allSelected = currentRecords.isNotEmpty() && validSelectedIds.size >= currentRecords.size
+        FloatingSelectionBar(
+            selectedCount = chosen.size,
+            allSelected = allSelected,
+            onToggleAll = {
+                selectedRecordIds = if (allSelected) emptySet() else currentRecords.map { it.id }.toSet()
+            },
+            onCancel = { selectedRecordIds = emptySet() },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            if (recordTab == "download") {
+                ActionButton("仅删记录", {
+                    model.deleteDownloadRecords(chosen, deleteLocalFiles = false)
+                    selectedRecordIds = emptySet()
+                }, Modifier.weight(1f), compact = true, primary = false)
+                ActionButton("删记录和文件", { pendingDeleteDownloads = chosen }, Modifier.weight(1f), compact = true)
+            } else {
+                ActionButton("删除选中记录（保留远端）", {
+                    model.deleteUploadRecords(chosen)
+                    selectedRecordIds = emptySet()
+                }, Modifier.fillMaxWidth(), compact = true)
+            }
+        }
+    }
     }
 }
 
@@ -2535,7 +2603,7 @@ private fun AboutPage(model: SyncViewModel) {
     PageColumn {
         UiCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Image(painterResource(R.drawable.ic_sync), null, Modifier.size(44.dp))
+                Image(painterResource(R.drawable.ic_sync), null, Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)))
                 Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
             }
             Spacer(Modifier.height(14.dp))

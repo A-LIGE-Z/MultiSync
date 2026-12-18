@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner glass ring -->
+    <path
+        android:fillColor="#1AFFFFFF"
+        android:pathData="M54,23A31,31 0,1 1,54 85A31,31 0,1 1,54 23Z" />
+    <!-- Upper sweeping sync arc + rounded chevron -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M36.14,47.5A19,19 0,0 1,72.35 49.08"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M65.4,44.2L72.35,49.08L75.9,41.3"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+    <!-- Lower sweeping sync arc + rounded chevron (soft ice-white for depth) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71.86,60.5A19,19 0,0 1,35.65 58.92"
+        android:strokeColor="#DBEAFE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M42.6,63.8L35.65,58.92L32.1,66.7"
+        android:strokeColor="#DBEAFE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+    <!-- Dual overlapping device/app tiles in center -->
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M47.8,45.5H54.2A2.3,2.3 0,0 1,56.5 47.8V55.2A2.3,2.3 0,0 1,54.2 57.5H47.8A2.3,2.3 0,0 1,45.5 55.2V47.8A2.3,2.3 0,0 1,47.8 45.5Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M53.8,50.5H60.2A2.3,2.3 0,0 1,62.5 52.8V60.2A2.3,2.3 0,0 1,60.2 62.5H53.8A2.3,2.3 0,0 1,51.5 60.2V52.8A2.3,2.3 0,0 1,53.8 50.5Z" />
+</vector>
