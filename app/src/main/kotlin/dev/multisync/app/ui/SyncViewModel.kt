@@ -1561,7 +1561,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     fun saveApp(rule: AppRule, onSaved: () -> Unit) = action {
         validatePackageName(rule.packageName.trim())
         require(rule.publish || rule.subscribe || rule.effectiveBackupPrivateData(app.settings.defaultAppRule())) { "请至少选择发布、订阅或私有目录备份" }
-        require(rule.packageName != app.packageName) { "首版不支持同步客户端自身更新" }
+        require(rule.packageName != app.packageName) { "不支持通过规则同步客户端自身，请前往「设置 → 关于 → 检查更新」升级" }
         val info = withContext(Dispatchers.IO) { app.coordinator.packageInfo(rule.packageName.trim()) }
         val signers = app.coordinator.signers(info)
         require(signers.isNotEmpty()) { "无法读取此软件签名" }

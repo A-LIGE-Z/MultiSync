@@ -38,7 +38,7 @@ internal fun ConfigurationBackupPage(model: SyncViewModel) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 680.dp).fillMaxSize().verticalScroll(scroll).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            AppText("备份软件规则、备份规则、OpenList 连接及同步设置。", size = 12.sp,
+            AppText("导出或导入软件规则、默认规则、文件备份规则、OpenList 连接与调度设置。", size = 12.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
             if (state.busy) UiCard { AppText("正在处理配置，请稍候…", size = 13.sp) }
             if (state.error.isNotBlank()) UiCard { AppText(state.error, size = 13.sp, maxLines = 5) }
@@ -65,7 +65,7 @@ internal fun ConfigurationBackupPage(model: SyncViewModel) {
             }
             SectionLabel("导入恢复")
             UiCard {
-                AppText("选择备份文件，先预览内容，再替换当前配置。设备标识始终保留；目录授权会在本机重新检查。", size = 12.sp, maxLines = 4)
+                AppText("选择备份文件，先预览内容再替换当前配置。本机设备标识与已备份指纹始终保留；目录授权会在本机重新核验。", size = 12.sp, maxLines = 4)
                 Spacer(Modifier.height(12.dp))
                 ActionButton("选择配置文件", { importer.launch(arrayOf("application/json", "text/*", "application/octet-stream")) },
                     Modifier.fillMaxWidth(), primary = false, enabled = !state.busy)

@@ -61,8 +61,8 @@ internal fun FileAccessPage(model: SyncViewModel) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 AppText("下载与导出工作目录", weight = FontWeight.Medium)
                 AppText("Download/MultiSync", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                AppText(if (access) "远端下载的安装包和文件会保存到这里；本机提取的 APK 也导出到这里用于上传。授权后自动创建。"
-                    else "授权文件访问后会自动创建该目录，用于保存远端下载和本机提取的 APK。",
+                AppText(if (access) "远端下载的安装包（.apk / .apks）、已归档文件与导出日志均保存在此目录；本机提取的安装包也会暂存于此用于上传。"
+                    else "授权文件访问后会自动创建该目录，用于保存远端下载的安装包、归档文件与导出日志。",
                     size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
             }
         }

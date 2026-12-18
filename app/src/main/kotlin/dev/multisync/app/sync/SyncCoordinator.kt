@@ -1118,7 +1118,7 @@ class SyncCoordinator(private val application: SyncApplication) {
         val selected = release.release
         check(isReleaseApkPath(release.directory, selected)) { "安装包路径不属于发布目录" }
         if (isApkBundlePath(selected.apkPath)) {
-            log(rule.name, "发现更新", "版本 ${selected.versionName} 为 .apks 分包存档，暂不支持自动安装", runId = runId, scope = SyncScope.APPS)
+            log(rule.name, "发现更新", "版本 ${selected.versionName} 为 .apks 分包存档，暂不支持后台自动静默安装，请在软件页手动下载安装", runId = runId, scope = SyncScope.APPS)
             return
         }
         if (!rule.autoInstall) { log(rule.name, "发现更新", "版本 ${selected.versionName}，自动安装已关闭", runId = runId, scope = SyncScope.APPS); return }

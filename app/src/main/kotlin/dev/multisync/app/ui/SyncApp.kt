@@ -1486,7 +1486,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
     var pendingRestore by remember { mutableStateOf<Pair<AppRule, RemotePrivateDataBackup>?>(null) }
     pendingRestore?.let { (targetRule, targetBackup) ->
         MiuixConfirmDialog(show = true, title = "恢复 ${targetRule.name} 私有目录",
-            message = "将下载并校验 ${targetBackup.record.archiveName}，停止本机应用后覆盖其全部私有目录（${targetBackup.record.sections.joinToString("/")}），并修正权限与 SELinux。确定继续？",
+            message = "将下载并校验 ${targetBackup.record.archiveName}，停止本机应用并先暂存当前数据（失败自动回滚），再恢复私有目录（${targetBackup.record.sections.joinToString("/")}）并修正权限与 SELinux。确定继续？",
             confirmText = "下载并恢复",
             onConfirm = { model.restorePrivateData(targetRule, targetBackup); pendingRestore = null },
             onDismiss = { pendingRestore = null })
@@ -1531,7 +1531,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                     AppText("本机当前版本：${versionLabel(localApp.versionName, localApp.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
                 Spacer(Modifier.height(6.dp))
-                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一 .tar.gz 上传，需 Root 权限；恢复前会先停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一 .tar.gz 上传，需 Root 权限；恢复前会先预检空间与归档安全、暂存原目录以便失败自动回滚，再停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
                 Spacer(Modifier.height(12.dp))
                 ActionButton(
                     if (state.busy) "处理中…" else "立即备份并上传全部私有目录",
@@ -2069,7 +2069,7 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
             GroupDivider()
             ToggleRow("自动静默安装更新", install, { install = it }, "开启后自动静默安装下载的安装包，需要 Root 权限；点击下载记录卡片可拉起系统安装器（无需 Root）", subscribe)
             GroupDivider()
-            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录为 .tar.gz 上传，并在软件卡片右上角显示入口")
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录为 .tar.gz 上传，并在软件卡片右侧显示管理入口")
         }
         UiCard(padding = PaddingValues(0.dp)) {
             ToggleRow("跟随配置上传目录", follow, { follow = it })
@@ -2178,7 +2178,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             GroupDivider()
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
-            ToggleRow("自动安装更新", install, { install = it }, "需要 Root 授权", subscribe)
+            ToggleRow("自动静默安装更新", install, { install = it }, "需要 Root 授权；关闭时仍可手动下载并通过系统安装器安装（无需 Root）", subscribe)
             GroupDivider()
             ToggleRow("备份软件私有目录（需 Root）", privateData, { on ->
                 if (!on) { privateData = false; privateDataTouched = true } else {
@@ -2186,7 +2186,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
                     if (available) { privateData = true; privateDataTouched = true }
                     else { model.toast("该功能需要 Root 权限") }
                 }
-            }, "打包全部私有目录为 .tar.gz 上传到远端；开启后在软件卡片右上角可查看与恢复")
+            }, "打包全部私有目录为 .tar.gz 上传到远端（恢复前自动暂存原数据，失败自动回滚）；开启后可在软件卡片右侧图标查看与恢复")
             if (privateData) {
                 GroupDivider()
                 val intervalEditable = rootOk == true
@@ -2210,7 +2210,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
                     size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
             }
         }
-        if (split) AppText("分包应用会同时上传基础包与全部分包（存档用，暂不支持直接安装）。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        if (split) AppText("分包应用会打包为单个 .apks 归档上传；下载后可在记录页或备份软件中直接安装（有 Root 静默安装，无 Root 拉起系统安装器），暂不支持后台自动静默安装。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow(if (advanced) "收起更多选项" else "更多选项", "名称、导出目录与本地清理", onClick = { advanced = !advanced })
             if (advanced) {
@@ -2286,13 +2286,13 @@ private fun BackupEditor(initial: BackupRule, model: SyncViewModel, close: () ->
                 }
             }
         }
-        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("校验后清理本地", cleanup, { cleanup = it }, "新文件和重复文件均先校验远端") }
+        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("校验后清理本地", cleanup, { cleanup = it }, "新文件和重复文件均先校验远端；本地清理不会删除远端归档") }
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow(if (advanced) "收起扫描选项" else "扫描选项", "名称、子目录与稳定等待", onClick = { advanced = !advanced })
             if (advanced) {
                 GroupDivider()
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    EditField("稳定等待（秒）", stable, { stable = it }, "至少 60 秒", KeyboardType.Number)
+                    EditField("稳定等待（秒）", stable, { stable = it }, "至少 60 秒；首次扫描发现已超过该时长的历史文件会直接归档", KeyboardType.Number)
                 }
                 ToggleRow("启用规则", enabled, { enabled = it })
                 ToggleRow("包含子目录", recursive, { recursive = it })
@@ -2324,13 +2324,13 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
             GroupDivider()
             MenuRow("配置备份", "导出备份、导入恢复", Icons.Outlined.SettingsBackupRestore) { open("configuration-backup") }
             GroupDivider()
-            MenuRow("软件默认规则", "添加软件时勾选即按此默认规则", Icons.Outlined.Apps) { open("default-app-rule") }
+            MenuRow("软件默认规则", "添加软件时快捷开关默认套用此规则", Icons.Outlined.GridView) { open("default-app-rule") }
             GroupDivider()
-            MenuRow("最近任务", "查看最近 30 条任务", Icons.Outlined.Schedule) { open("recent-tasks") }
+            MenuRow("最近任务", "查看最近 30 条同步任务汇总", Icons.Outlined.Schedule) { open("recent-tasks") }
         }
         SectionLabel("权限")
         UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("文件访问权限", if (fileAccess) "设备存储已授权" else "可使用系统授权目录", Icons.Outlined.Folder) { open("file-access") }
+            MenuRow("文件访问权限", if (fileAccess) "设备存储已授权（Download/MultiSync）" else "未授权全部文件，可使用系统目录选择器", Icons.Outlined.Folder) { open("file-access") }
             if (Build.VERSION.SDK_INT >= 37) {
                 GroupDivider()
                 MenuRow("局域网访问", if (localNetwork) "已授权，可使用局域网与 SSH 通道" else "局域网或 SSH 通道需要此权限", Icons.Outlined.Wifi) {
@@ -2338,14 +2338,14 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
                 }
             }
             GroupDivider()
-            MenuRow("Root 授权", root, Icons.Outlined.Security) { model.checkRoot() }
-            if (Build.VERSION.SDK_INT >= 33) { GroupDivider(); MenuRow("任务通知", "查看后台同步状态", Icons.Outlined.Notifications) { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) } }
+            MenuRow("Root 授权", if (root == "尚未检查") "仅自动静默安装与私有目录备份/恢复需要（点击检查）" else root, Icons.Outlined.Security) { model.checkRoot() }
+            if (Build.VERSION.SDK_INT >= 33) { GroupDivider(); MenuRow("任务通知", "后台同步与下载进度通知", Icons.Outlined.Notifications) { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) } }
         }
         SectionLabel("诊断")
         UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("查看日志", "应用内查看与筛选日志，支持长按复制", Icons.Outlined.Description) { open("all-logs") }
+            MenuRow("查看日志", "按级别筛选与搜索任务日志，支持长按复制", Icons.Outlined.Description) { open("all-logs") }
             GroupDivider()
-            MenuRow("导出日志", "任务日志导出到 Download/MultiSync", Icons.Outlined.Download) { model.exportLogs() }
+            MenuRow("导出日志", "导出任务日志文本到 Download/MultiSync", Icons.Outlined.Download) { model.exportLogs() }
         }
         SectionLabel("应用")
         UiCard(padding = PaddingValues(0.dp)) {
@@ -2509,7 +2509,7 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
                 }
             }
         }
-        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "仅影响「自动检查」：开启后只在 Wi‑Fi 等不计流量网络自动同步，关闭则移动数据也会自动同步。手动检查不受此限制，请注意流量消耗") }
+        UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "开启后定时自动检查与非本机手动下载仅在 Wi‑Fi 等不计流量网络运行；手动检查及本机 127.0.0.1 OpenList 不受此限制。") }
     }
 }
 
@@ -2607,7 +2607,7 @@ private fun AboutPage(model: SyncViewModel) {
                 Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
             }
             Spacer(Modifier.height(14.dp))
-            AppText("支持单 APK 同步、共享目录归档与远端文件浏览；“自动安装”与应用私有数据备份/恢复需要 Root，其余功能均无需 Root；分包安装尚未开放。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("支持单 APK 与分包（.apks）发布与安装、共享目录去重归档、远端文件管理与配置加密备份。仅“后台自动静默安装”与“应用私有数据备份/恢复”需要 Root，其余功能（含 .apks 手动安装）均无需 Root。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow("检查更新", when {

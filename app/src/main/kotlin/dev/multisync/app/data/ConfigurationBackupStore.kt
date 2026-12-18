@@ -83,8 +83,7 @@ internal class ConfigurationBackupStore(private val app: SyncApplication) {
                         warnings.add("${rule.name}：未保存受信任签名，请重新选择软件确认。")
                     }
                     if (rule.publish && !info.applicationInfo?.splitSourceDirs.isNullOrEmpty()) {
-                        enabled = false
-                        warnings.add("${rule.name}：本机使用分包安装，发布规则已暂停。")
+                        warnings.add("${rule.name}：本机为分包应用，将按 .apks 归档发布。")
                     }
                 } catch (_: Exception) {
                     enabled = false
