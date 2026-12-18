@@ -1,6 +1,9 @@
 package dev.multisync.app.ui
 
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ContentValues
 import android.os.Build
 import android.os.Environment
@@ -28,6 +31,7 @@ import java.util.Locale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.multisync.app.BuildConfig
+import dev.multisync.app.R
 import dev.multisync.app.SyncApplication
 import java.util.concurrent.TimeUnit
 import dev.multisync.app.data.RuleEntity
@@ -116,6 +120,23 @@ data class ApkDownloadState(val ready: Boolean = false, val active: Boolean = fa
 
 data class AppUpdateState(val checking: Boolean = false, val latest: String = "", val url: String = "", val name: String = "",
     val upToDate: Boolean = false, val error: String = "")
+
+data class PendingInstallRequest(
+    val uri: Uri,
+    val fileName: String,
+    val savedLabel: String = "",
+    val id: Long = System.nanoTime(),
+)
+
+internal fun buildApkInstallIntent(uri: Uri, name: String, fromActivity: Boolean): Intent = Intent(Intent.ACTION_VIEW).apply {
+    setDataAndType(uri, "application/vnd.android.package-archive")
+    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    if (!fromActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    clipData = ClipData.newRawUri(name, uri)
+}
+
+private const val UPDATE_CHANNEL_ID = "app-update"
+private const val UPDATE_READY_NOTIFICATION_ID = 7002
 
 data class BackupApk(val path: String, val packageName: String, val label: String, val versionName: String, val versionCode: Long, val size: Long, val ruleName: String)
 
@@ -210,6 +231,28 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     val appUpdate = mutableAppUpdate.asStateFlow()
     private val mutableUpdatePrompt = MutableStateFlow<AppUpdateState?>(null)
     val updatePrompt = mutableUpdatePrompt.asStateFlow()
+    private val mutablePendingInstall = MutableStateFlow<PendingInstallRequest?>(null)
+    val pendingInstall = mutablePendingInstall.asStateFlow()
+    @Volatile private var appInForeground: Boolean = false
+
+    fun setAppForeground(foreground: Boolean) {
+        appInForeground = foreground
+    }
+
+    fun requestInstall(uri: Uri, fileName: String, savedLabel: String = "") {
+        mutablePendingInstall.value = PendingInstallRequest(uri = uri, fileName = fileName, savedLabel = savedLabel)
+    }
+
+    fun consumePendingInstall(id: Long) {
+        if (mutablePendingInstall.value?.id == id) mutablePendingInstall.value = null
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        runCatching { manager?.cancel(UPDATE_READY_NOTIFICATION_ID) }
+    }
+
+    fun notifyInstallHint(text: String) {
+        notify(text)
+        toast(text)
+    }
 
     /** Silent version check when the app opens; shows a prompt only for a newer, not-yet-ignored version. */
     fun checkUpdateOnLaunch() {
@@ -743,8 +786,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         if (!file.isFile) { toast("安装包已删除"); return@action }
         try {
             val target = prepareInstallUri(Uri.fromFile(file), file.name)
-            launchInstaller(target, file.name)
-            toast("正在打开安装器…")
+            requestInstall(target, file.name)
+            toast("正在打开系统安装器…")
         } catch (e: Exception) { toast("无法打开安装器：${e.message ?: ""}") }
     }
 
@@ -1721,13 +1764,34 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         FileProvider.getUriForFile(app, app.packageName + ".fileprovider", temp)
     }
 
-    private fun launchInstaller(target: Uri, name: String) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(target, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            clipData = ClipData.newRawUri(name, target)
+    private fun postUpdateReadyNotification(target: Uri, fileName: String, version: String) {
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(UPDATE_CHANNEL_ID, "应用更新", NotificationManager.IMPORTANCE_HIGH),
+            )
         }
-        app.startActivity(intent)
+        val installIntent = buildApkInstallIntent(target, fileName, fromActivity = false)
+        val pendingIntent = PendingIntent.getActivity(
+            app,
+            UPDATE_READY_NOTIFICATION_ID,
+            installIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        @Suppress("DEPRECATION")
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            android.app.Notification.Builder(app, UPDATE_CHANNEL_ID)
+        } else {
+            android.app.Notification.Builder(app)
+        }
+        val notification = builder
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("多端同步 $version 已下载完成")
+            .setContentText("点击拉起系统安装器完成更新")
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+        runCatching { manager.notify(UPDATE_READY_NOTIFICATION_ID, notification) }
     }
 
     fun installFromRecord(record: TransferRecord) = action {
@@ -1775,8 +1839,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
         try {
             val target = prepareInstallUri(parsedUri, record.name)
-            launchInstaller(target, record.name)
-            mutableRecordsMessage.value = "正在打开安装器…"
+            requestInstall(target, record.name)
+            mutableRecordsMessage.value = "正在打开系统安装器…"
         } catch (exception: Exception) {
             mutableRecordsMessage.value = "无法拉起安装器：${exception.message ?: ""}"
         }
@@ -1832,7 +1896,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val proxies = settings.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
                         .map { if (it.endsWith("/")) it else "$it/" }.toList()
                     val candidates = (proxies.map { it + target.url } + target.url).distinct()
-                    val temp = File(app.cacheDir, "update-$ver-${System.currentTimeMillis()}.apk")
+                    val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+                    app.cacheDir.listFiles { _, n -> n.startsWith("install-update-") && n.endsWith(".apk") }
+                        ?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+                    val temp = File(app.cacheDir, "install-update-$ver-${System.currentTimeMillis()}.apk")
                     try {
                         var lastError: Exception? = null
                         var downloadedOk = false
@@ -1886,7 +1953,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                         check(expectedSigners.isNotEmpty() && downloadedSigners == expectedSigners) { "更新包签名与当前应用不一致，已拒绝安装" }
                         val size = temp.length()
                         val managedRoot = ManagedStorage.ensure(app)
-                        if (managedRoot != null) {
+                        val (recordDetail, label) = if (managedRoot != null) {
                             val dest = File(managedRoot, fileName)
                             val part = File(managedRoot, "$fileName.part")
                             try {
@@ -1897,20 +1964,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 part.delete()
                                 throw e
                             }
-                            runBlocking { runCatching {
-                                dao.addTransfer(
-                                    TransferRecord(
-                                        direction = "download",
-                                        name = fileName,
-                                        packageName = app.packageName,
-                                        versionName = target.latest,
-                                        size = size,
-                                        status = "success",
-                                        detail = Uri.fromFile(dest).toString(),
-                                    ),
-                                )
-                            } }
-                            FileProvider.getUriForFile(app, app.packageName + ".fileprovider", dest) to ManagedStorage.label(dest)
+                            Uri.fromFile(dest).toString() to ManagedStorage.label(dest)
                         } else if (Build.VERSION.SDK_INT >= 29) {
                             val values = ContentValues().apply {
                                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -1932,29 +1986,34 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                                 runCatching { resolver.delete(savedUri, null, null) }
                                 throw e
                             }
-                            runBlocking { runCatching {
-                                dao.addTransfer(
-                                    TransferRecord(
-                                        direction = "download",
-                                        name = fileName,
-                                        packageName = app.packageName,
-                                        versionName = target.latest,
-                                        size = size,
-                                        status = "success",
-                                        detail = savedUri.toString(),
-                                    ),
-                                )
-                            } }
-                            savedUri to "Download/${ManagedStorage.FOLDER_NAME}/$fileName"
+                            savedUri.toString() to "Download/${ManagedStorage.FOLDER_NAME}/$fileName"
                         } else {
-                            error("请先在「设置 → 文件访问权限」授权，再下载更新到 Download/${ManagedStorage.FOLDER_NAME}")
+                            Uri.fromFile(temp).toString() to "应用缓存/$fileName"
                         }
-                    } finally {
+                        runBlocking { runCatching {
+                            dao.addTransfer(
+                                TransferRecord(
+                                    direction = "download",
+                                    name = fileName,
+                                    packageName = app.packageName,
+                                    versionName = target.latest,
+                                    size = size,
+                                    status = "success",
+                                    detail = recordDetail,
+                                ),
+                            )
+                        } }
+                        // Always install from the verified cache FileProvider URI so Android 10+/HyperOS PackageInstaller
+                        // never fails on MediaStore or shared-storage URIs.
+                        FileProvider.getUriForFile(app, app.packageName + ".fileprovider", temp) to label
+                    } catch (e: Throwable) {
                         temp.delete()
+                        throw e
                     }
                 }
-                launchInstaller(installUri, fileName)
-                val doneMsg = "已下载到 $savedLabel，正在打开安装器…"
+                requestInstall(installUri, fileName, savedLabel)
+                if (!appInForeground) postUpdateReadyNotification(installUri, fileName, target.latest)
+                val doneMsg = "已下载到 $savedLabel，正在打开系统安装器…"
                 notify(doneMsg)
                 toast(doneMsg)
             } catch (cancelled: CancellationException) {

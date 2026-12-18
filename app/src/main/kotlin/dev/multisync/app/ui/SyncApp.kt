@@ -162,20 +162,73 @@ fun SyncApp(model: SyncViewModel) {
     LaunchedEffect(message) { if (message.isNotBlank()) { delay(7000); model.dismissMessage() } }
     BackHandler(enabled = detail.isNotEmpty()) { closeDetail() }
     val updatePrompt by model.updatePrompt.collectAsStateWithLifecycle()
+    val pendingInstall by model.pendingInstall.collectAsStateWithLifecycle()
+    val appUpdateTransfer by model.appUpdateTransfer.collectAsStateWithLifecycle()
     var updateDialog by remember { mutableStateOf<AppUpdateState?>(null) }
+    var awaitingInstallPermission by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     LaunchedEffect(Unit) {
         model.checkUpdateOnLaunch()
         model.checkObservedAppVersions()
     }
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) model.checkObservedAppVersions()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    model.setAppForeground(true)
+                    model.checkObservedAppVersions()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                    model.setAppForeground(false)
+                }
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            model.setAppForeground(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
     LaunchedEffect(updatePrompt) { updateDialog = updatePrompt }
+    LaunchedEffect(pendingInstall, isResumed) {
+        val req = pendingInstall ?: return@LaunchedEffect
+        if (!isResumed) return@LaunchedEffect
+        val host = activity ?: appContext
+        val needsUnknownSourcePermission = Build.VERSION.SDK_INT >= 26 && !appContext.packageManager.canRequestPackageInstalls()
+        if (needsUnknownSourcePermission) {
+            if (!awaitingInstallPermission) {
+                awaitingInstallPermission = true
+                runCatching {
+                    val permIntent = Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${appContext.packageName}"),
+                    ).apply { if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    host.startActivity(permIntent)
+                    model.notifyInstallHint("请先允许「安装未知应用」，返回后将自动打开系统安装器")
+                }.onFailure { err ->
+                    awaitingInstallPermission = false
+                    model.consumePendingInstall(req.id)
+                    model.notifyInstallHint("无法打开安装权限设置：${err.message ?: ""}")
+                }
+            } else {
+                awaitingInstallPermission = false
+                model.consumePendingInstall(req.id)
+                model.notifyInstallHint("未授予「安装未知应用」权限，请授权后在「记录」页点击安装包安装")
+            }
+            return@LaunchedEffect
+        }
+        awaitingInstallPermission = false
+        model.consumePendingInstall(req.id)
+        runCatching {
+            host.startActivity(buildApkInstallIntent(req.uri, req.fileName, fromActivity = activity != null))
+        }.onFailure { err ->
+            model.notifyInstallHint("无法拉起系统安装器：${err.message ?: "请检查系统安装器设置"}")
+        }
+    }
     MiuixTheme(colors = if (dark) darkColorScheme() else lightColorScheme()) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             updateDialog?.let { prompt ->
@@ -249,6 +302,11 @@ fun SyncApp(model: SyncViewModel) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 AppText(message, Modifier.weight(1f), size = 12.sp, color = MiuixTheme.colorScheme.primary, maxLines = 3)
                                 IconButton(onClick = model::dismissMessage) { Icon(Icons.Outlined.Close, "关闭提示", Modifier.size(18.dp)) }
+                            }
+                        }
+                        if (appUpdateTransfer.active && !(detail.isEmpty() && tab == 2)) {
+                            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                                TransferCard(appUpdateTransfer, cancel = model::cancelAppUpdateDownload, cancelLabel = "取消下载")
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
