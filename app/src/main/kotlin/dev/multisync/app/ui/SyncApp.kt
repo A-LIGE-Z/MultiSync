@@ -37,10 +37,6 @@ import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.*
-import androidx.compose.material.icons.rounded.FolderCopy
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SwapVerticalCircle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -137,8 +133,8 @@ fun SyncApp(model: SyncViewModel) {
     val appContext = LocalContext.current
     val dark = settings.theme == "dark" || (settings.theme == "system" && isSystemInDarkTheme())
     val labels = listOf("软件", "文件备份", "记录", "设置")
-    val selectedIcons = listOf(Icons.Rounded.GridView, Icons.Rounded.FolderCopy, Icons.Rounded.SwapVerticalCircle, Icons.Rounded.Settings)
-    val unselectedIcons = listOf(Icons.Outlined.GridView, Icons.Outlined.FolderCopy, Icons.Outlined.SwapVerticalCircle, Icons.Outlined.Settings)
+    val selectedIcons = listOf(NavIcons.SoftwareSelected, NavIcons.BackupSelected, NavIcons.TransfersSelected, NavIcons.SettingsSelected)
+    val unselectedIcons = listOf(NavIcons.SoftwareOutline, NavIcons.BackupOutline, NavIcons.TransfersOutline, NavIcons.SettingsOutline)
     var hideFab by remember { mutableStateOf(false) }
     fun closeDetail() {
         detail = when {
