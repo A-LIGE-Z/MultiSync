@@ -24,6 +24,11 @@ data class BackupSettings(
     val theme: String = "system", val softwareUploadPath: String = "多端同步/apps",
     val fileUploadPath: String = "多端同步/backups", val sshEnabled: Boolean = false,
     val autoInstallDownloads: Boolean = true,
+    val verifyMode: String = "strict",
+    val maxRemoteApkVersions: Int = 0,
+    val maxPrivateDataBackups: Int = 0,
+    val privateDataCompression: String = "gzip",
+    val privateDataUserId: Int = 0,
 )
 
 @Serializable
@@ -158,9 +163,13 @@ object ConfigurationBackupCodec {
         normalizeRemoteDirectory(settings.softwareUploadPath)
         normalizeRemoteDirectory(settings.fileUploadPath)
         if (settings.baseUrl.isNotBlank()) {
-            val url = settings.baseUrl.trim().toHttpUrlOrNull()
-            require(url != null && url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null &&
-                (url.isHttps || settings.allowHttp)) { "配置中的 WebDAV 地址无效" }
+            if (isSftpUrl(settings.baseUrl)) {
+                normalizeWebDavUrl(settings.baseUrl)
+            } else {
+                val url = settings.baseUrl.trim().toHttpUrlOrNull()
+                require(url != null && url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null &&
+                    (url.isHttps || settings.allowHttp)) { "配置中的连接地址无效" }
+            }
         }
         require(backup.apps.size + backup.backups.size <= 1000) { "配置规则过多，最多支持 1000 条" }
         val ids = backup.apps.map { it.id } + backup.backups.map { it.id }

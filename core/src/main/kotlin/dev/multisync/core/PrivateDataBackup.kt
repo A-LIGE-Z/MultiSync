@@ -26,6 +26,9 @@ data class PrivateDataManifest(
     val deviceId: String = "",
     val deviceName: String = "",
     val createdAt: Long = 0,
+    val compressed: Boolean = true,
+    val encrypted: Boolean = false,
+    val userId: Int = 0,
 )
 
 @Serializable
@@ -43,6 +46,9 @@ data class PrivateDataRecord(
     val deviceId: String = "",
     val deviceName: String = "",
     val createdAt: Long = 0,
+    val compressed: Boolean = true,
+    val encrypted: Boolean = false,
+    val userId: Int = 0,
 )
 
 data class RemotePrivateDataBackup(val directory: String, val record: PrivateDataRecord)
@@ -50,25 +56,45 @@ data class RemotePrivateDataBackup(val directory: String, val record: PrivateDat
 fun formatPrivateDataTimestamp(timeMillis: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date(timeMillis))
 
-fun privateDataArchiveName(applicationName: String, timestamp: String): String {
+private val PRIVATE_DATA_ARCHIVE_SUFFIXES = listOf(".tar.gz.enc", ".tar.enc", ".tar.gz", ".tar")
+
+fun isPrivateDataArchiveName(name: String): Boolean =
+    !name.contains('/') && !name.contains('\\') && PRIVATE_DATA_ARCHIVE_SUFFIXES.any { name.endsWith(it, ignoreCase = true) }
+
+fun stripPrivateDataArchiveExtension(archiveName: String): String {
+    val suffix = PRIVATE_DATA_ARCHIVE_SUFFIXES.firstOrNull { archiveName.endsWith(it, ignoreCase = true) }
+        ?: throw IllegalArgumentException("私有目录归档文件名无效")
+    return archiveName.dropLast(suffix.length)
+}
+
+fun privateDataArchiveName(
+    applicationName: String,
+    timestamp: String,
+    compressed: Boolean = true,
+    encrypted: Boolean = false,
+): String {
     require(timestamp.matches(Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}-\\d{2}-\\d{2}"))) { "私有目录备份时间戳无效" }
-    return "${applicationFolderName(applicationName)}私有目录文件$timestamp.tar.gz"
+    val ext = buildString {
+        append(if (compressed) ".tar.gz" else ".tar")
+        if (encrypted) append(".enc")
+    }
+    return "${applicationFolderName(applicationName)}私有目录文件$timestamp$ext"
 }
 
 fun privateDataArchivePath(appRemoteDirectory: String, archiveName: String): String {
-    require(archiveName.endsWith(".tar.gz") && !archiveName.contains('/') && !archiveName.contains('\\')) { "私有目录归档文件名无效" }
+    require(isPrivateDataArchiveName(archiveName)) { "私有目录归档文件名无效" }
     return remoteChildPath(appRemoteDirectory, "$PRIVATE_DATA_DIR/$archiveName")
 }
 
 fun privateDataRecordPath(appRemoteDirectory: String, archiveName: String): String {
-    require(archiveName.endsWith(".tar.gz") && !archiveName.contains('/') && !archiveName.contains('\\')) { "私有目录归档文件名无效" }
-    return remoteChildPath(appRemoteDirectory, "$PRIVATE_DATA_RECORDS_DIR/${archiveName.removeSuffix(".tar.gz")}.json")
+    require(isPrivateDataArchiveName(archiveName)) { "私有目录归档文件名无效" }
+    return remoteChildPath(appRemoteDirectory, "$PRIVATE_DATA_RECORDS_DIR/${stripPrivateDataArchiveExtension(archiveName)}.json")
 }
 
 fun resolvePrivateDataArchivePath(appRemoteDirectory: String, record: PrivateDataRecord): String? {
     if (record.schema != 1 || record.size <= 0 || !record.sha256.matches(Regex("[a-f0-9]{64}"))) return null
     if (runCatching { validatePackageName(record.packageName) }.isFailure) return null
-    if (!record.archiveName.endsWith(".tar.gz") || record.archiveName.contains('/') || record.archiveName.contains('\\')) return null
+    if (!isPrivateDataArchiveName(record.archiveName)) return null
     if (record.sections.isEmpty() || record.sections.any { it !in ALL_PRIVATE_DATA_SECTIONS }) return null
     val expectedPath = runCatching { privateDataArchivePath(appRemoteDirectory, record.archiveName) }.getOrNull() ?: return null
     val actualPath = runCatching { normalizeRemotePath(record.archivePath) }.getOrNull() ?: return null
@@ -179,6 +205,7 @@ fun CloudGateway.uploadPrivateDataBackup(
     appRemoteDirectory: String,
     archiveFile: File,
     record: PrivateDataRecord,
+    fastVerify: Boolean = false,
     stage: (String) -> Unit = {},
 ) {
     val root = normalizeRemoteDirectory(appRemoteDirectory)
@@ -186,7 +213,7 @@ fun CloudGateway.uploadPrivateDataBackup(
     stage("计算归档校验值")
     val expected = digest(archiveFile)
     check(expected.sha256 == record.sha256 && expected.size == record.size) { "私有目录归档校验值不匹配" }
-    uploadVerified(record.archivePath, archiveFile, expected, stage)
+    uploadVerified(record.archivePath, archiveFile, expected, stage, fastVerify = fastVerify)
     checkCancellation()
     val recordPath = privateDataRecordPath(root, record.archiveName)
     val encoded = SyncJson.encodeToString(record).toByteArray()
@@ -270,7 +297,7 @@ class RemotePrivateDataCatalog(private val cloud: CloudGateway, private val para
         forEachCatalogParallel(dirs, parallelism) { index, dir ->
             val dataDir = remoteChildPath(dir, PRIVATE_DATA_DIR)
             val archiveNames = readAt(dataDir) {
-                cloud.list(dataDir).asSequence().filter { !it.isDirectory && it.name.endsWith(".tar.gz", ignoreCase = true) }
+                cloud.list(dataDir).asSequence().filter { !it.isDirectory && isPrivateDataArchiveName(it.name) }
                     .map { it.name }.toSet()
             }.orEmpty()
             if (archiveNames.isNotEmpty()) {

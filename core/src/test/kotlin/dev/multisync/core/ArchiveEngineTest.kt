@@ -56,6 +56,7 @@ class ArchiveEngineTest {
         var recordResponseLost = false
         val reads = mutableListOf<String>()
         override fun exists(path: String) = objects.containsKey(path)
+        override fun statSize(path: String): Long? = objects[path]?.size?.toLong()
         override fun putFile(path: String, file: File) {
             contentUploads++
             objects[path] = if (corruptUpload) "truncated".toByteArray() else file.readBytes()
@@ -276,6 +277,26 @@ class ArchiveEngineTest {
         } finally {
             file1.delete()
             file2.delete()
+        }
+    }
+
+    @Test fun fastVerifySkipsObjectReadbackWhenKeepingLocalFileButEnforcesStrictShaBeforeDeleting() {
+        val cloud = FakeCloud()
+        val file = snapshot()
+        try {
+            val engine = ArchiveEngine(cloud)
+            val kept = engine.archive(file, "keep.bin", "k1", "backups", "dev-1", "rule-1", deleteAfterVerify = false,
+                sourceStillMatches = { true }, deleteSource = { true }, fastVerify = true)
+            assertTrue(kept.uploaded)
+            assertFalse(kept.deleted)
+            assertEquals(0, cloud.reads.count { it == kept.objectPath })
+
+            val deleted = engine.archive(file, "del.bin", "d1", "backups", "dev-1", "rule-1", deleteAfterVerify = true,
+                sourceStillMatches = { true }, deleteSource = { true }, fastVerify = true)
+            assertTrue(deleted.deleted)
+            assertTrue(cloud.reads.count { it == deleted.objectPath } >= 1)
+        } finally {
+            file.delete()
         }
     }
 }

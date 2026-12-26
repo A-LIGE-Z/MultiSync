@@ -4,8 +4,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import dev.multisync.core.isLoopbackUrl
+import dev.multisync.core.normalizeWebDavUrl
+import java.net.URI
 
 const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
@@ -15,7 +16,8 @@ fun hasLocalNetworkAccess(context: Context): Boolean = Build.VERSION.SDK_INT < 3
 fun needsLocalNetwork(settings: Settings): Boolean {
     if (isLoopbackUrl(settings.baseUrl)) return false
     if (settings.sshEnabled) return true
-    val host = settings.baseUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return false
+    val rawHost = runCatching { URI(normalizeWebDavUrl(settings.baseUrl)).host }.getOrNull()?.lowercase() ?: return false
+    val host = rawHost.removePrefix("[").removeSuffix("]")
     val octets = host.split('.').mapNotNull { it.toIntOrNull() }
     return host.endsWith(".local") || host.endsWith(".lan") ||
         host.startsWith("fe80:") || (host.startsWith("fc") && host.contains(':')) || (host.startsWith("fd") && host.contains(':')) ||

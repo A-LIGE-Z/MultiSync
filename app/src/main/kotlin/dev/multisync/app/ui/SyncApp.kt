@@ -73,8 +73,11 @@ import dev.multisync.app.data.RuleEntity
 import dev.multisync.app.data.Settings
 import dev.multisync.app.data.TaskLog
 import dev.multisync.app.data.TransferRecord
+import dev.multisync.app.sync.ShizukuInstaller
+import dev.multisync.app.sync.ShizukuStatus
 import dev.multisync.app.sync.SyncTransferState
 import dev.multisync.app.sync.SyncScope
+import rikka.shizuku.Shizuku
 import dev.multisync.core.AppRule
 import dev.multisync.core.ArchivedFile
 import dev.multisync.core.BackupRule
@@ -93,6 +96,7 @@ import dev.multisync.core.applicationFolderName
 import dev.multisync.core.appUploadPath
 import dev.multisync.core.backupUploadPath
 import dev.multisync.core.effectiveBackupPrivateData
+import dev.multisync.core.isSftpUrl
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -180,6 +184,14 @@ fun SyncApp(model: SyncViewModel) {
     LaunchedEffect(Unit) {
         model.checkUpdateOnLaunch()
         model.checkObservedAppVersions()
+        model.refreshShizuku()
+    }
+    DisposableEffect(Unit) {
+        val shizukuListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+            if (requestCode == ShizukuInstaller.PERMISSION_REQUEST_CODE) model.refreshShizuku()
+        }
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuListener) }
+        onDispose { runCatching { Shizuku.removeRequestPermissionResultListener(shizukuListener) } }
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -188,6 +200,7 @@ fun SyncApp(model: SyncViewModel) {
                     isResumed = true
                     model.setAppForeground(true)
                     model.checkObservedAppVersions()
+                    model.refreshShizuku()
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     isResumed = false
@@ -1580,13 +1593,50 @@ private fun DeployGuidePage() {
 
 @Composable
 private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
+    val settings by model.settings.collectAsStateWithLifecycle()
     var pendingRestore by remember { mutableStateOf<Pair<AppRule, RemotePrivateDataBackup>?>(null) }
+    var restorePassword by remember { mutableStateOf("") }
     pendingRestore?.let { (targetRule, targetBackup) ->
-        MiuixConfirmDialog(show = true, title = "恢复 ${targetRule.name} 私有目录",
-            message = "将下载并校验 ${targetBackup.record.archiveName}，停止本机应用并先暂存当前数据（失败自动回滚），再恢复私有目录（${targetBackup.record.sections.joinToString("/")}）并修正权限与 SELinux。确定继续？",
-            confirmText = "下载并恢复",
-            onConfirm = { model.restorePrivateData(targetRule, targetBackup); pendingRestore = null },
-            onDismiss = { pendingRestore = null })
+        val rec = targetBackup.record
+        val needsManualPassword = rec.encrypted && !settings.hasPrivateDataPassword
+        Dialog(onDismissRequest = { pendingRestore = null; restorePassword = "" }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Column(Modifier.fillMaxWidth(0.92f).clip(RoundedCornerShape(22.dp)).background(MiuixTheme.colorScheme.surface)
+                .padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("恢复 ${targetRule.name} 私有目录", size = 17.sp, weight = FontWeight.SemiBold, maxLines = 2)
+                AppText(
+                    "将下载并校验 ${rec.archiveName}，停止本机应用并先暂存当前数据（失败自动回滚），再恢复私有目录（${rec.sections.joinToString("/")}）并修正权限与 SELinux。" +
+                        if (rec.userId > 0) "目标用户空间：#${rec.userId}。" else "",
+                    size = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 10,
+                )
+                if (rec.encrypted) {
+                    EditField(
+                        label = "解密密码（AES-256-GCM）",
+                        value = restorePassword,
+                        onChange = { restorePassword = it },
+                        hint = if (settings.hasPrivateDataPassword) "留空则使用本机已保存的加密密码" else "请输入备份时设置的加密密码",
+                        keyboardType = KeyboardType.Password,
+                        password = true,
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ActionButton("取消", { pendingRestore = null; restorePassword = "" }, Modifier.weight(1f), compact = true, primary = false)
+                    ActionButton(
+                        "下载并恢复",
+                        {
+                            val pwd = restorePassword.takeIf { it.isNotEmpty() }
+                            model.restorePrivateData(targetRule, targetBackup, pwd)
+                            pendingRestore = null
+                            restorePassword = ""
+                        },
+                        Modifier.weight(1f),
+                        compact = true,
+                        enabled = !needsManualPassword || restorePassword.isNotEmpty(),
+                    )
+                }
+            }
+        }
     }
     var selectedPrivateKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDeletePrivate by remember { mutableStateOf<List<RemotePrivateDataBackup>?>(null) }
@@ -1603,7 +1653,6 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
     val state = observedState.takeIf { it.packageName == rule.packageName } ?: PrivateDataState(loading = true)
     val appsTransfer by model.appsTransfer.collectAsStateWithLifecycle()
     val installed by model.installedApps.collectAsStateWithLifecycle()
-    val settings by model.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]
     val localApp = installed.firstOrNull { it.packageName == rule.packageName }
@@ -1684,6 +1733,14 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                         AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
                     }
                     AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
+                    if (rec.encrypted || !rec.compressed || rec.userId > 0) {
+                        Spacer(Modifier.height(5.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (rec.encrypted) StatusPill("AES-256 加密", MiuixTheme.colorScheme.primary)
+                            if (!rec.compressed) StatusPill("极速无压缩", StatusAmber)
+                            if (rec.userId > 0) StatusPill("用户 #${rec.userId}", StatusGreen)
+                        }
+                    }
                     Spacer(Modifier.height(6.dp))
                     AppText("$deviceLabel · ${fmtBytes(rec.size, locale)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
                     if (rec.versionCode > 0 || rec.versionName.isNotBlank()) {
@@ -2282,7 +2339,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             GroupDivider()
             ToggleRow("自动静默安装更新", if (isSelf) false else install, { install = it },
                 if (isSelf) "客户端自身不支持后台静默覆盖安装；下载后可手动安装或通过「设置 → 关于 → 检查更新」升级"
-                else "需要 Root 授权；关闭时仍可手动下载并通过系统安装器安装（无需 Root）",
+                else "支持 Root 或 Shizuku（免 Root）自动静默安装；关闭时仍可手动通过系统安装器安装",
                 enabled = !isSelf && subscribe)
             GroupDivider()
             ToggleRow("备份软件私有目录（需 Root）", if (isSelf) false else privateData, { on ->
@@ -2420,14 +2477,24 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
     val appVersion = remember(context) { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty().ifBlank { "?" } }
     val fileAccess by model.fileAccess.collectAsStateWithLifecycle()
     val localNetwork by model.localNetworkAccess.collectAsStateWithLifecycle()
+    val shizukuStatus by model.shizuku.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { model.refreshShizuku() }
     val localPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { model.refreshLocalNetworkAccess() }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> model.notify(if (granted) "通知已启用" else "可在应用内查看任务状态") }
     PageColumn {
         SectionLabel("同步服务")
         UiCard(padding = PaddingValues(0.dp)) {
-            MenuRow("OpenList 连接", if (settings.baseUrl.isBlank()) "尚未配置" else "已配置", Icons.Outlined.Cloud) { open("connection") }
+            MenuRow(
+                "同步服务器连接",
+                when {
+                    settings.baseUrl.isBlank() -> "尚未配置（支持 OpenList WebDAV / SFTP 直连）"
+                    isSftpUrl(settings.baseUrl) -> "SFTP 直连 · 已配置"
+                    else -> "OpenList / WebDAV · 已配置"
+                },
+                Icons.Outlined.Cloud,
+            ) { open("connection") }
             GroupDivider()
-            MenuRow("设备与调度", "${settings.deviceName} · ${scheduleSummary(settings)}", Icons.Outlined.Schedule) { open("schedule") }
+            MenuRow("设备、调度与策略", "${settings.deviceName} · ${scheduleSummary(settings)}", Icons.Outlined.Schedule) { open("schedule") }
             GroupDivider()
             MenuRow("配置备份", "导出备份、导入恢复", Icons.Outlined.SettingsBackupRestore) { open("configuration-backup") }
             GroupDivider()
@@ -2445,7 +2512,17 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
                 }
             }
             GroupDivider()
-            MenuRow("Root 授权", if (root == "尚未检查") "仅自动静默安装与私有目录备份/恢复需要（点击检查）" else root, Icons.Outlined.Security) { model.checkRoot() }
+            MenuRow(
+                "Shizuku 授权（免 Root 静默安装）",
+                when (shizukuStatus) {
+                    ShizukuStatus.AUTHORIZED -> "已授权，支持免 Root 自动静默安装单包与 .apks 分包"
+                    ShizukuStatus.NEED_PERMISSION -> "检测到 Shizuku 正在运行，点击授予安装权限"
+                    ShizukuStatus.NOT_RUNNING -> "未运行或未安装（可选，用于免 Root 自动安装）"
+                },
+                Icons.Outlined.SystemUpdate,
+            ) { model.requestShizukuPermission() }
+            GroupDivider()
+            MenuRow("Root 授权", if (root == "未检查" || root == "尚未检查") "用于私有目录备份/恢复与静默安装（点击检查）" else root, Icons.Outlined.Security) { model.checkRoot() }
             if (Build.VERSION.SDK_INT >= 33) { GroupDivider(); MenuRow("任务通知", "后台同步与下载进度通知", Icons.Outlined.Notifications) { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) } }
         }
         SectionLabel("诊断")
@@ -2482,7 +2559,7 @@ private fun ConnectionEditor(initial: Settings, model: SyncViewModel, close: () 
     EditorLayout("保存连接", { model.saveSettings(draft(), password) { password = ""; close() } }) {
         UiCard {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                EditField("WebDAV 地址", url, { url = it }, "例如 https://example.com/dav/", KeyboardType.Uri)
+                EditField("服务器地址（WebDAV / SFTP）", url, { url = it }, "例如 https://example.com/dav/ 或 sftp://192.168.1.10/sync/", KeyboardType.Uri)
                 EditField("用户名", username, { username = it })
                 EditField("密码", password, { password = it }, if (initial.hasPassword) "已保存密码，留空保持" else "", KeyboardType.Password, password = true)
             }
@@ -2568,6 +2645,12 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
     var hour by rememberSaveable(initial.weeklyHour) { mutableStateOf(initial.weeklyHour.toString().padStart(2, '0')) }
     var minute by rememberSaveable(initial.weeklyMinute) { mutableStateOf(initial.weeklyMinute.toString().padStart(2, '0')) }
     var unmetered by rememberSaveable(initial.unmeteredOnly) { mutableStateOf(initial.unmeteredOnly) }
+    var verifyMode by rememberSaveable(initial.verifyMode) { mutableStateOf(initial.verifyMode) }
+    var maxApkVersions by rememberSaveable(initial.maxRemoteApkVersions) { mutableStateOf(initial.maxRemoteApkVersions) }
+    var maxPrivateBackups by rememberSaveable(initial.maxPrivateDataBackups) { mutableStateOf(initial.maxPrivateDataBackups) }
+    var privateCompression by rememberSaveable(initial.privateDataCompression) { mutableStateOf(initial.privateDataCompression) }
+    var privateUserId by rememberSaveable(initial.privateDataUserId) { mutableStateOf(initial.privateDataUserId) }
+    var privatePwdDraft by remember { mutableStateOf("") }
     EditorLayout("保存设置", {
         val h = hour.toIntOrNull(); val m = minute.toIntOrNull()
         if (mode == "weekly" && days.isEmpty()) { model.toast("请选择至少一个星期"); return@EditorLayout }
@@ -2577,7 +2660,16 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
         model.savePreferences(initial.copy(deviceName = modelName,
             intervalMinutes = privateIntervalMinutes(intervalText, intervalUnit).coerceAtLeast(15),
             scheduleMode = mode, weeklyDays = days.sorted(), weeklyHour = h ?: 8, weeklyMinute = m ?: 0,
-            unmeteredOnly = unmetered))
+            unmeteredOnly = unmetered,
+            verifyMode = verifyMode,
+            maxRemoteApkVersions = maxApkVersions,
+            maxPrivateDataBackups = maxPrivateBackups,
+            privateDataCompression = privateCompression,
+            privateDataUserId = privateUserId))
+        if (privatePwdDraft.isNotBlank()) {
+            model.savePrivateDataPassword(privatePwdDraft)
+            privatePwdDraft = ""
+        }
         close()
     }) {
         UiCard {
@@ -2617,6 +2709,97 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
             }
         }
         UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "开启后定时自动检查与非本机手动下载仅在 Wi‑Fi 等不计流量网络运行；手动检查及本机 127.0.0.1 OpenList 不受此限制。") }
+        SectionLabel("上传校验与历史版本保留")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("上传后校验策略", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "strict" to "完整回读 SHA-256",
+                    right = "fast" to "快速校验（免全量回读）",
+                    selected = verifyMode,
+                    onChange = { verifyMode = it },
+                )
+                AppText(
+                    if (verifyMode == "fast") "快速校验仅核验远端文件大小（免去大文件二次下载，公网提速明显）；开启「校验后清理本地」的规则仍强制完整 SHA-256 回读。"
+                    else "严格模式：每次上传后全量回读远端文件校验 SHA-256，安全性最高。",
+                    size = 11.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 3,
+                )
+                GroupDivider()
+                AppText("远端历史 APK 保留份数", size = 13.sp, weight = FontWeight.Medium)
+                RetentionCountSelector(maxApkVersions) { maxApkVersions = it }
+                AppText("每次发布新版本后，自动清理该软件超出份数的最旧远端安装包（0/不限为永久保留）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                GroupDivider()
+                AppText("远端私有目录备份保留份数", size = 13.sp, weight = FontWeight.Medium)
+                RetentionCountSelector(maxPrivateBackups) { maxPrivateBackups = it }
+                AppText("每次成功上传私有目录备份后，自动清理该软件超出份数的最旧快照。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+            }
+        }
+        SectionLabel("私有目录高级选项（Root）")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("归档压缩方式", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "gzip" to "Gzip 压缩 (.tar.gz)",
+                    right = "none" to "极速无压缩 (.tar)",
+                    selected = privateCompression,
+                    onChange = { privateCompression = it },
+                )
+                AppText("大体积应用选「极速无压缩」可大幅缩短打包与恢复耗时。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                GroupDivider()
+                AppText("目标 Android 用户空间", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "0" to "主用户 (0)",
+                    right = "999" to "应用双开 (999)",
+                    selected = if (privateUserId == 999) "999" else "0",
+                    onChange = { privateUserId = it.toIntOrNull() ?: 0 },
+                )
+                AppText("支持小米应用双开（User 999）私有目录备份与恢复，默认主用户 0。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                GroupDivider()
+                EditField(
+                    label = "端到端加密密码（AES-256-GCM）",
+                    value = privatePwdDraft,
+                    onChange = { privatePwdDraft = it },
+                    hint = if (initial.hasPrivateDataPassword) "已启用加密（KeyStore 保护）；留空保持，输入新密码可更新" else "选填（至少 4 位）；设置后私有目录归档自动加密为 .enc 再上传",
+                    keyboardType = KeyboardType.Password,
+                    password = true,
+                )
+                if (initial.hasPrivateDataPassword) {
+                    ActionButton("关闭私有目录加密（清除已保存密码）", { model.savePrivateDataPassword(null) }, Modifier.fillMaxWidth(), primary = false, compact = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BinaryChoiceRow(left: Pair<String, String>, right: Pair<String, String>, selected: String, onChange: (String) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surfaceContainerHigh).padding(3.dp)) {
+        listOf(left, right).forEach { (value, label) ->
+            val on = selected == value
+            Box(Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(if (on) colors.primary else Color.Transparent)
+                .clickable { onChange(value) }.padding(vertical = 8.dp, horizontal = 6.dp), contentAlignment = Alignment.Center) {
+                AppText(label, size = 12.sp, weight = FontWeight.Medium, color = if (on) Color.White else colors.onSurface, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RetentionCountSelector(selected: Int, onChange: (Int) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(0 to "不限", 1 to "1", 2 to "2", 3 to "3", 5 to "5", 10 to "10").forEach { (count, label) ->
+            val on = selected == count
+            Box(Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(10.dp))
+                .background(if (on) colors.primary else colors.surfaceContainerHigh)
+                .clickable { onChange(count) }, contentAlignment = Alignment.Center) {
+                AppText(label, size = 12.sp, weight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (on) Color.White else colors.onSurface, maxLines = 1)
+            }
+        }
     }
 }
 
@@ -2714,7 +2897,7 @@ private fun AboutPage(model: SyncViewModel) {
                 Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
             }
             Spacer(Modifier.height(14.dp))
-            AppText("支持单 APK 与分包（.apks）发布与安装、共享目录去重归档、远端文件管理与配置加密备份。仅“后台自动静默安装”与“应用私有数据备份/恢复”需要 Root，其余功能（含 .apks 手动安装）均无需 Root。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("支持单 APK 与分包（.apks）发布与安装、OpenList WebDAV 与 SFTP 直连 NAS、共享目录去重归档、历史版本自动保留清理与 AES-256-GCM 私有目录加密备份。后台静默安装支持 Root 或免 Root 的 Shizuku 授权，仅应用私有目录备份/恢复需要 Root。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow("检查更新", when {

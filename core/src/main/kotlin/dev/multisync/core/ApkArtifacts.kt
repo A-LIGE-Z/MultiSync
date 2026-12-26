@@ -66,10 +66,17 @@ fun isReleaseApkPath(directory: String, release: Release): Boolean = resolveRele
 class RemoteContentConflict(message: String) : IllegalStateException(message)
 
 /** Copy a verified legacy artifact on the server when available; records are committed by the caller afterwards. */
-fun CloudGateway.publishNamedApk(path: String, legacyPaths: List<String>, snapshot: File, expected: FileDigest, stage: (String) -> Unit = {}): Boolean {
+fun CloudGateway.publishNamedApk(
+    path: String,
+    legacyPaths: List<String>,
+    snapshot: File,
+    expected: FileDigest,
+    fastVerify: Boolean = false,
+    stage: (String) -> Unit = {},
+): Boolean {
     if (exists(path)) {
-        stage("已有安装包回读校验")
-        try { verify(path, expected) }
+        stage(if (fastVerify) "已有安装包快速校验" else "已有安装包回读校验")
+        try { if (fastVerify) verifyQuick(path, expected) else verify(path, expected) }
         catch (_: RemoteContentMismatch) { throw RemoteContentConflict("远端存在同名但内容不同的安装包：${path.substringAfterLast('/')}，已跳过上传，本地副本已保留") }
         return false
     }
@@ -88,8 +95,8 @@ fun CloudGateway.publishNamedApk(path: String, legacyPaths: List<String>, snapsh
                 catch (verification: Exception) { exception.addSuppressed(verification); throw exception }
             }
             if (copied) {
-                stage("远端回读校验")
-                verify(path, expected)
+                stage(if (fastVerify) "远端快速校验" else "远端回读校验")
+                if (fastVerify) verifyQuick(path, expected) else verify(path, expected)
                 return false
             }
         }
@@ -104,7 +111,12 @@ fun CloudGateway.publishNamedApk(path: String, legacyPaths: List<String>, snapsh
         try { verify(path, expected); return true }
         catch (verification: Exception) { exception.addSuppressed(verification); throw exception }
     }
-    stage("远端回读校验")
-    verify(path, expected)
+    if (fastVerify) {
+        stage("远端快速校验")
+        verifyQuick(path, expected)
+    } else {
+        stage("远端回读校验")
+        verify(path, expected)
+    }
     return true
 }

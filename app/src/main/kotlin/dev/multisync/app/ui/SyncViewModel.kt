@@ -55,6 +55,10 @@ import dev.multisync.app.data.PreparedConfiguration
 import dev.multisync.app.data.hasLocalNetworkAccess
 import dev.multisync.app.data.needsLocalNetwork
 import dev.multisync.app.sync.RootShell
+import dev.multisync.app.sync.ShizukuInstaller
+import dev.multisync.app.sync.ShizukuStatus
+import dev.multisync.app.sync.SilentInstallChannel
+import dev.multisync.app.sync.SilentInstaller
 import dev.multisync.app.sync.SyncScheduler
 import dev.multisync.app.sync.SyncScope
 import dev.multisync.app.sync.visibleSyncTask
@@ -247,6 +251,30 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         if (mutablePendingInstall.value?.id == id) mutablePendingInstall.value = null
         val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         runCatching { manager?.cancel(UPDATE_READY_NOTIFICATION_ID) }
+    }
+
+    private val mutableShizuku = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
+    val shizuku = mutableShizuku.asStateFlow()
+
+    fun refreshShizuku() {
+        mutableShizuku.value = ShizukuInstaller.status()
+    }
+
+    fun requestShizukuPermission() {
+        val current = ShizukuInstaller.status()
+        mutableShizuku.value = current
+        when (current) {
+            ShizukuStatus.AUTHORIZED -> toast("Shizuku 已授权，可免 Root 自动静默安装")
+            ShizukuStatus.NEED_PERMISSION -> {
+                if (!ShizukuInstaller.requestPermission()) toast("无法拉起 Shizuku 授权弹窗")
+            }
+            ShizukuStatus.NOT_RUNNING -> toast("未检测到运行中的 Shizuku 服务，请先启动 Shizuku")
+        }
+    }
+
+    fun savePrivateDataPassword(password: String?) = action {
+        withContext(Dispatchers.IO) { app.settings.savePrivateDataPassword(password?.trim()) }
+        toast(if (password.isNullOrBlank()) "已关闭私有目录备份加密" else "已保存私有目录加密密码（KeyStore 保护）")
     }
 
     fun notifyInstallHint(text: String) {
@@ -616,15 +644,16 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取版本" }
                     check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问，再读取版本" }
-                    val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
+                    val tunnel = if (connection.sshEnabled && !isSftpUrl(connection.baseUrl)) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
                     try {
-                        val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
-                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        val catalog = RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true,
-                            previousRecords = cache?.records.orEmpty()).readSources(roots, rulePaths) { done, total ->
-                            if (generation == versionsGeneration) mutableVersions.update { it.copy(completedDirectories = done, totalDirectories = total) }
+                        openCloudGateway(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null).use { cloud ->
+                            val catalog = RemoteVersionCatalog(cloud, parallelism = 4, verifyApkExists = true,
+                                previousRecords = cache?.records.orEmpty()).readSources(roots, rulePaths) { done, total ->
+                                if (generation == versionsGeneration) mutableVersions.update { it.copy(completedDirectories = done, totalDirectories = total) }
+                            }
+                            catalog to buildComparisons(localApps, catalog.versions)
                         }
-                        catalog to buildComparisons(localApps, catalog.versions)
                     } finally { tunnel?.close() }
                 } }
                 if (generation != versionsGeneration) return@launch
@@ -710,11 +739,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取" }
                     check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问后重试" }
-                    val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
+                    val tunnel = if (connection.sshEnabled && !isSftpUrl(connection.baseUrl)) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
                     try {
-                        val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
-                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        RemoteArchiveCatalog(cloud, parallelism = 5).read(roots)
+                        openCloudGateway(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null).use { cloud ->
+                            RemoteArchiveCatalog(cloud, parallelism = 5).read(roots)
+                        }
                     } finally { tunnel?.close() }
                 } }
                 if (result == null) {
@@ -827,13 +857,16 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk", true) }.orEmpty()
                 check(apks.isNotEmpty()) { ".apks 中没有 APK 文件" }
-                if (RootShell.check()) {
+                val sortedApks = apks.sortedBy { if (it.name.equals("base.apk", true)) 0 else 1 }
+                val silentChannel = SilentInstaller.checkChannel()
+                if (silentChannel != SilentInstallChannel.NONE) {
+                    val channelName = if (silentChannel == SilentInstallChannel.SHIZUKU) "Shizuku" else "Root"
                     installedByRoot = runCatching {
-                        RootShell.installMultiple(apks.sortedBy { if (it.name.equals("base.apk", true)) 0 else 1 })
+                        SilentInstaller.installMultiple(sortedApks)
                     }.onFailure {
-                        app.coordinator.log("安装分包", "Root 安装失败", it.message ?: "未知错误", level = "error")
+                        app.coordinator.log("安装分包", "$channelName 安装失败", it.message ?: "未知错误", level = "error")
                     }.isSuccess
-                    if (installedByRoot) app.coordinator.log("安装分包", "成功", ".apks 已通过 Root 安装", level = "success")
+                    if (installedByRoot) app.coordinator.log("安装分包", "成功", ".apks 已通过 $channelName 静默安装", level = "success")
                 }
                 if (!installedByRoot) {
                     val installer = app.packageManager.packageInstaller
@@ -972,50 +1005,51 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val part = File(out.parentFile, "${out.name}.${UUID.randomUUID()}.part")
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == apkConnectionKey(connection)) { "连接已变化，请重新读取" }
-                    val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
+                    val tunnel = if (connection.sshEnabled && !isSftpUrl(connection.baseUrl)) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
                     try {
-                        val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                        openCloudGateway(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
                             tunnel != null || connection.allowHttp, secureTunnel = tunnel != null,
-                            onTransfer = { p -> setState(FileDownloadState(active = true, status = "下载中", done = p.bytes, total = p.totalBytes ?: rec.size, fileName = displayName, bytesPerSecond = p.bytesPerSecond)) })
-                        val rel = rec.relativePath.ifBlank { rec.originalName }
-                        val candidates = listOfNotNull(
-                            remoteChildPath(file.directory, "objects/${rec.sha256.take(2)}/${rec.sha256}/blob"),
-                            remoteChildPath(file.directory, rel),
-                            remoteChildPath(file.directory, "packages/${rec.sha256}.apk"),
-                            rec.objectPath.takeIf { it.isNotBlank() },
-                        ).distinct()
-                        var input: java.io.InputStream? = null
-                        var lastErr: Exception? = null
-                        for (candidate in candidates) {
-                            try { input = cloud.open(candidate); break }
-                            catch (e: java.io.InterruptedIOException) { throw e }
-                            catch (e: Exception) {
-                                lastErr = e
-                                val msg = e.message ?: ""
-                                if (msg.contains("HTTP 404") || msg.contains("storage not found", ignoreCase = true) || msg.contains("object not found", ignoreCase = true)) continue
-                                else throw e
-                            }
-                        }
-                        if (input == null) throw (lastErr ?: IllegalStateException("远端文件不存在（404）"))
-                        val md = java.security.MessageDigest.getInstance("SHA-256")
-                        var count = 0L
-                        input.use { ins ->
-                            part.outputStream().use { output ->
-                                val buffer = ByteArray(128 * 1024)
-                                while (true) {
-                                    checkCancellation()
-                                    val n = ins.read(buffer)
-                                    if (n < 0) break
-                                    if (n == 0) continue
-                                    md.update(buffer, 0, n); output.write(buffer, 0, n); count += n
+                            onTransfer = { p -> setState(FileDownloadState(active = true, status = "下载中", done = p.bytes, total = p.totalBytes ?: rec.size, fileName = displayName, bytesPerSecond = p.bytesPerSecond)) }).use { cloud ->
+                            val rel = rec.relativePath.ifBlank { rec.originalName }
+                            val candidates = listOfNotNull(
+                                remoteChildPath(file.directory, "objects/${rec.sha256.take(2)}/${rec.sha256}/blob"),
+                                remoteChildPath(file.directory, rel),
+                                remoteChildPath(file.directory, "packages/${rec.sha256}.apk"),
+                                rec.objectPath.takeIf { it.isNotBlank() },
+                            ).distinct()
+                            var input: java.io.InputStream? = null
+                            var lastErr: Exception? = null
+                            for (candidate in candidates) {
+                                try { input = cloud.open(candidate); break }
+                                catch (e: java.io.InterruptedIOException) { throw e }
+                                catch (e: Exception) {
+                                    lastErr = e
+                                    val msg = e.message ?: ""
+                                    if (msg.contains("HTTP 404") || msg.contains("storage not found", ignoreCase = true) || msg.contains("object not found", ignoreCase = true) || msg.contains("No such file", ignoreCase = true)) continue
+                                    else throw e
                                 }
                             }
+                            if (input == null) throw (lastErr ?: IllegalStateException("远端文件不存在（404）"))
+                            val md = java.security.MessageDigest.getInstance("SHA-256")
+                            var count = 0L
+                            input.use { ins ->
+                                part.outputStream().use { output ->
+                                    val buffer = ByteArray(128 * 1024)
+                                    while (true) {
+                                        checkCancellation()
+                                        val n = ins.read(buffer)
+                                        if (n < 0) break
+                                        if (n == 0) continue
+                                        md.update(buffer, 0, n); output.write(buffer, 0, n); count += n
+                                    }
+                                }
+                            }
+                            val sha = md.digest().joinToString("") { "%02x".format(it) }
+                            check(count == rec.size && sha == rec.sha256) { "文件校验失败" }
+                            if (out.exists()) out.delete()
+                            check(part.renameTo(out)) { "无法保存已校验的文件" }
+                            out.absolutePath
                         }
-                        val sha = md.digest().joinToString("") { "%02x".format(it) }
-                        check(count == rec.size && sha == rec.sha256) { "文件校验失败" }
-                        if (out.exists()) out.delete()
-                        check(part.renameTo(out)) { "无法保存已校验的文件" }
-                        out.absolutePath
                     } finally {
                         part.delete()
                         tunnel?.close()
@@ -1052,8 +1086,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 require(draft.baseUrl.isNotBlank()) { "请先填写 WebDAV 地址，再选择目录" }
                 val directory = normalizeRemoteDirectory(path)
                 val entries = runInterruptible(Dispatchers.IO) {
-                    WebDavClient(draft.baseUrl, draft.username, password.ifBlank { app.settings.password() }, draft.allowHttp)
-                        .listDirectories(directory).sortedBy { it.name.lowercase() }
+                    openCloudGateway(draft.baseUrl, draft.username, password.ifBlank { app.settings.password() }, draft.allowHttp).use { cloud ->
+                        cloud.listDirectories(directory).sortedBy { it.name.lowercase() }
+                    }
                 }
                 if (generation == directoriesGeneration) mutableDirectories.value = RemoteDirectoriesState(path = directory, loaded = true, directories = entries)
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -1326,8 +1361,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveSettings(settings: Settings, password: String, onSaved: () -> Unit = {}) = action {
-        require(settings.baseUrl.isNotBlank()) { "请填写 OpenList WebDAV 地址" }
-        WebDavClient(settings.baseUrl, settings.username, password, settings.allowHttp)
+        require(settings.baseUrl.isNotBlank()) { "请填写 OpenList WebDAV 或 SFTP 地址" }
+        openCloudGateway(settings.baseUrl, settings.username, password, settings.allowHttp).close()
         withContext(Dispatchers.IO) { app.settings.save(settings, password.takeIf { it.isNotBlank() }) }
         clearRemoteVersions()
         SyncScheduler.schedule(app, app.settings.state.value)
@@ -1346,9 +1381,11 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     fun testConnection(settings: Settings, password: String) = action {
         notify("正在测试连接")
         withContext(Dispatchers.IO) {
-            WebDavClient(settings.baseUrl, settings.username, password.ifBlank { app.settings.password() }, settings.allowHttp).checkConnection()
+            openCloudGateway(settings.baseUrl, settings.username, password.ifBlank { app.settings.password() }, settings.allowHttp).use {
+                it.checkConnection()
+            }
         }
-        toast("WebDAV 目录读取成功；上传权限会在实际任务中验证")
+        toast(if (isSftpUrl(settings.baseUrl)) "SFTP 连接与目录读取成功" else "WebDAV 目录读取成功；上传权限会在实际任务中验证")
     }
 
     fun importUploadTunnel(uri: Uri, baseUrl: String, onImported: () -> Unit) = action {
@@ -1456,31 +1493,32 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 if (appRules.isEmpty()) return@launch
                 val credentials = app.settings.connectionSnapshot()
                 if (apkConnectionKey(credentials.settings) != apkConnectionKey(connection)) return@launch
-                val tunnel = if (connection.sshEnabled) runCatching {
+                val tunnel = if (connection.sshEnabled && !isSftpUrl(connection.baseUrl)) runCatching {
                     SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl)
                 }.getOrNull() else null
                 try {
-                    val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
-                        tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                    for (rule in appRules) {
-                        if (apkConnectionKey(settings.value) != apkConnectionKey(connection)) return@launch
-                        val query = PrivateDataQuery(apkConnectionKey(connection), rule)
-                        val existing = privateDataSnapshots[query]
-                        if (existing != null && existing.checkedAt != 0L &&
-                            android.os.SystemClock.elapsedRealtime() - existing.checkedAt < PRIVATE_DATA_FRESH_MILLIS) continue
-                        val result = withTimeoutOrNull(30_000) { runInterruptible(Dispatchers.IO) {
-                            val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
-                                .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
-                            val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
-                            val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
-                                .filter { it.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(it, connection.softwareUploadPath)) }
-                            val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
-                            RemotePrivateDataCatalog(cloud, parallelism = 2)
-                                .readIncremental(dirs, rule.packageName, existing?.result?.recordCache.orEmpty())
-                        } } ?: continue
-                        if (result.problems.isEmpty() && result.backups.size <= 512) {
-                            privateDataSnapshots[query] = PrivateDataSnapshot(result, android.os.SystemClock.elapsedRealtime())
-                            if (privateDataSnapshots.size > 16) privateDataSnapshots.remove(privateDataSnapshots.keys.first())
+                    openCloudGateway(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                        tunnel != null || connection.allowHttp, secureTunnel = tunnel != null).use { cloud ->
+                        for (rule in appRules) {
+                            if (apkConnectionKey(settings.value) != apkConnectionKey(connection)) return@launch
+                            val query = PrivateDataQuery(apkConnectionKey(connection), rule)
+                            val existing = privateDataSnapshots[query]
+                            if (existing != null && existing.checkedAt != 0L &&
+                                android.os.SystemClock.elapsedRealtime() - existing.checkedAt < PRIVATE_DATA_FRESH_MILLIS) continue
+                            val result = withTimeoutOrNull(30_000) { runInterruptible(Dispatchers.IO) {
+                                val label = runCatching { app.coordinator.packageInfo(rule.packageName).applicationInfo?.loadLabel(app.packageManager)?.toString() }
+                                    .getOrNull().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
+                                val currentPath = appUploadPath(rule.copy(applicationName = label), connection.softwareUploadPath)
+                                val extraDirs = (listOf(rule.remotePath) + rule.legacyRemotePaths)
+                                    .filter { it.isNotBlank() && (!rule.followUploadPath || sameMountPrefix(it, connection.softwareUploadPath)) }
+                                val dirs = (listOf(currentPath) + extraDirs).filter(String::isNotBlank).distinct()
+                                RemotePrivateDataCatalog(cloud, parallelism = 2)
+                                    .readIncremental(dirs, rule.packageName, existing?.result?.recordCache.orEmpty())
+                            } } ?: continue
+                            if (result.problems.isEmpty() && result.backups.size <= 512) {
+                                privateDataSnapshots[query] = PrivateDataSnapshot(result, android.os.SystemClock.elapsedRealtime())
+                                if (privateDataSnapshots.size > 16) privateDataSnapshots.remove(privateDataSnapshots.keys.first())
+                            }
                         }
                     }
                 } finally { tunnel?.close() }
@@ -1519,12 +1557,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     val credentials = app.settings.connectionSnapshot()
                     check(apkConnectionKey(credentials.settings) == query.connection) { "连接已变化，请刷新重试" }
                     check(!needsLocalNetwork(connection) || hasLocalNetworkAccess(app)) { "请在设置中允许局域网访问后重试" }
-                    val tunnel = if (connection.sshEnabled) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
+                    val tunnel = if (connection.sshEnabled && !isSftpUrl(connection.baseUrl)) SshOpenListTunnel.open(checkNotNull(credentials.tunnel), connection.baseUrl) else null
                     try {
-                        val cloud = WebDavClient(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
-                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null)
-                        RemotePrivateDataCatalog(cloud, parallelism = 4)
-                            .readIncremental(dirs, rule.packageName, snapshot?.result?.recordCache.orEmpty())
+                        openCloudGateway(tunnel?.davUrl ?: connection.baseUrl, connection.username, credentials.password,
+                            tunnel != null || connection.allowHttp, secureTunnel = tunnel != null).use { cloud ->
+                            RemotePrivateDataCatalog(cloud, parallelism = 4)
+                                .readIncremental(dirs, rule.packageName, snapshot?.result?.recordCache.orEmpty())
+                        }
                     } finally { tunnel?.close() }
                 } }
                 if (generation != privateDataGeneration || apkConnectionKey(settings.value) != query.connection) return@launch
@@ -1582,7 +1621,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup) {
+    fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup, overridePassword: String? = null) {
         val state = mutablePrivateData.value
         if (state.busy) return
         if (state.stale || state.packageName != rule.packageName || backup !in state.backups ||
@@ -1593,7 +1632,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         mutablePrivateData.value = mutablePrivateData.value.copy(busy = true, error = "")
         viewModelScope.launch {
             try {
-                val restored = withContext(Dispatchers.IO) { app.coordinator.downloadAndRestorePrivateData(rule, backup) }
+                val restored = withContext(Dispatchers.IO) {
+                    app.coordinator.downloadAndRestorePrivateData(rule, backup, overridePassword)
+                }
                 toast("已恢复 ${rule.name} 私有目录（${restored.sections.joinToString("/")}），可重新打开应用")
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)
             } catch (cancelled: CancellationException) {

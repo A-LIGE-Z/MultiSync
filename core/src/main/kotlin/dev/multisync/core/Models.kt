@@ -14,10 +14,24 @@ val SyncJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
  * method downgraded), which previously showed up as a version scan that hung at "读取中".
  * Storing the normalised value prevents that class of failure. Blank input is rejected.
  */
+fun isSftpUrl(value: String): Boolean = value.trim().startsWith("sftp://", ignoreCase = true)
+
 fun normalizeWebDavUrl(value: String): String {
     val trimmed = value.trim()
-    require(trimmed.isNotEmpty()) { "WebDAV 地址不能为空" }
-    require(trimmed.none { it.isWhitespace() }) { "WebDAV 地址不能包含空白字符" }
+    require(trimmed.isNotEmpty()) { "连接地址不能为空" }
+    require(trimmed.none { it.isWhitespace() }) { "连接地址不能包含空白字符" }
+    if (isSftpUrl(trimmed)) {
+        val uri = try { java.net.URI(trimmed) } catch (_: Exception) { error("SFTP 地址格式不正确") }
+        require(!uri.host.isNullOrBlank()) { "SFTP 地址缺少主机名" }
+        require(uri.port == -1 || uri.port in 1..65535) { "SFTP 端口无效" }
+        require(uri.userInfo == null && uri.query == null && uri.fragment == null) {
+            "连接地址不能包含凭据或查询参数"
+        }
+        val path = (uri.rawPath ?: "/").let { if (it.isEmpty()) "/" else if (it.endsWith("/")) it else "$it/" }
+        val hostPart = if (uri.host.contains(':') && !uri.host.startsWith('[')) "[${uri.host}]" else uri.host
+        val portPart = if (uri.port > 0) ":${uri.port}" else ""
+        return "sftp://$hostPart$portPart$path"
+    }
     val withScheme = if (trimmed.contains("://")) trimmed else "https://$trimmed"
     val adjusted = if (withScheme.endsWith("/")) withScheme else "$withScheme/"
     val url = adjusted.toHttpUrlOrNull() ?: error("WebDAV 地址格式不正确")

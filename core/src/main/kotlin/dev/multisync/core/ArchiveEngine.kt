@@ -8,15 +8,19 @@ import java.util.UUID
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 
-interface CloudGateway {
+interface CloudGateway : AutoCloseable {
     fun exists(path: String): Boolean
+    fun statSize(path: String): Long? = null
     fun putFile(path: String, file: File)
     fun putFile(path: String, file: File, expected: FileDigest?) = putFile(path, file)
     fun putBytes(path: String, bytes: ByteArray)
     fun open(path: String): InputStream
     fun list(path: String): List<RemoteEntry>
+    fun listDirectories(path: String): List<RemoteEntry> = list(path).filter { it.isDirectory }
+    fun checkConnection() { list("") }
     fun copyFile(source: String, destination: String): Boolean = false
     fun delete(path: String): Boolean = false
+    override fun close() {}
 }
 
 fun digest(stream: InputStream): FileDigest = copyAndDigest(stream)
@@ -68,11 +72,32 @@ fun CloudGateway.verify(path: String, expected: FileDigest) {
     if (actual != expected) throw RemoteContentMismatch()
 }
 
-fun CloudGateway.uploadVerified(path: String, snapshot: File, expected: FileDigest, stage: (String) -> Unit = {}): Boolean {
+/**
+ * Fast post-upload check: confirms remote size matches [expected.size] via metadata (`HEAD`/`PROPFIND`/`stat`).
+ * Falls back to full SHA-256 read-back if the server does not report content length.
+ */
+fun CloudGateway.verifyQuick(path: String, expected: FileDigest) {
+    val remoteSize = statSize(path)
+    if (remoteSize == null) {
+        verify(path, expected)
+        return
+    }
+    if (remoteSize != expected.size) throw RemoteContentMismatch()
+}
+
+fun CloudGateway.uploadVerified(
+    path: String,
+    snapshot: File,
+    expected: FileDigest,
+    stage: (String) -> Unit = {},
+    fastVerify: Boolean = false,
+): Boolean {
     if (exists(path)) {
-        stage("已有文件回读校验")
-        try { verify(path, expected); return false }
-        catch (_: RemoteContentMismatch) { stage("修复不完整的远端文件") }
+        stage(if (fastVerify) "已有文件快速校验" else "已有文件回读校验")
+        try {
+            if (fastVerify) verifyQuick(path, expected) else verify(path, expected)
+            return false
+        } catch (_: RemoteContentMismatch) { stage("修复不完整的远端文件") }
     }
     stage("上传中")
     try { putFile(path, snapshot, expected) }
@@ -80,12 +105,18 @@ fun CloudGateway.uploadVerified(path: String, snapshot: File, expected: FileDige
         if (exception !is java.io.IOException &&
             !(exception is WebDavResponseException && (exception.statusCode >= 500 || exception.statusCode == 423)) &&
             !(exception is OpenListResponseException && (exception.statusCode >= 500 || exception.statusCode == 423))) throw exception
+        // Ambiguous upload failure always requires strict full SHA-256 verification.
         stage("上传响应中断，回读校验")
         try { verify(path, expected); return true }
         catch (verification: Exception) { exception.addSuppressed(verification); throw exception }
     }
-    stage("远端回读校验")
-    verify(path, expected)
+    if (fastVerify) {
+        stage("远端快速校验")
+        verifyQuick(path, expected)
+    } else {
+        stage("远端回读校验")
+        verify(path, expected)
+    }
     return true
 }
 
@@ -148,6 +179,7 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         deviceName: String = "",
         snapshotDigest: FileDigest? = null,
         updateIndex: Boolean = true,
+        fastVerify: Boolean = false,
     ): ArchiveResult {
         val root = normalizeRemoteDirectory(remoteDirectory)
         val expected = snapshotDigest ?: run {
@@ -156,7 +188,9 @@ class ArchiveEngine(private val cloud: CloudGateway) {
         }
         check(snapshot.length() == expected.size) { "暂存文件大小已变化，本地文件已保留" }
         val objectPath = remoteChildPath(root, "objects/${expected.sha256.take(2)}/${expected.sha256}/blob")
-        val uploaded = cloud.uploadVerified(objectPath, snapshot, expected, stage)
+        // Never use fastVerify when local source will be deleted after verification.
+        val allowFastVerify = fastVerify && !deleteAfterVerify
+        val uploaded = cloud.uploadVerified(objectPath, snapshot, expected, stage, fastVerify = allowFastVerify)
         checkCancellation()
         val recordId = archiveRecordId(deviceId, ruleId, sourceIdentity, originalName, expected.sha256)
         val recordPath = remoteChildPath(root, "records/$deviceId/$recordId.json")

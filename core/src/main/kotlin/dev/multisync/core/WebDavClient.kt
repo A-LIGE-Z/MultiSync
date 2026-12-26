@@ -215,7 +215,43 @@ class WebDavClient(
         return false
     }
 
-    fun checkConnection() {
+    override fun statSize(path: String): Long? {
+        checkCancellation()
+        execute(metadataTransport, request(path).head().build()).use {
+            if (it.code == 404) return null
+            if (it.isSuccessful) {
+                it.header("Content-Length")?.trim()?.toLongOrNull()?.takeIf { len -> len >= 0 }?.let { len -> return len }
+            }
+        }
+        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"""
+        val bytes = execute(metadataTransport, request(path).header("Depth", "0")
+            .method("PROPFIND", body.toRequestBody("application/xml; charset=utf-8".toMediaType())).build()).use {
+            if (it.code == 404) return null
+            if (it.code != 207 && !it.isSuccessful) return null
+            it.body?.bytes() ?: return null
+        }
+        val expected = url(path)
+        val expectedPath = URLDecoder.decode(expected.encodedPath.trimEnd('/').replace("+", "%2B"), "UTF-8")
+        val responses = runCatching { safeDocument(bytes).getElementsByTagNameNS("DAV:", "response") }.getOrNull() ?: return null
+        for (index in 0 until responses.length) {
+            val element = responses.item(index) as? Element ?: continue
+            val href = element.getElementsByTagNameNS("DAV:", "href").item(0)?.textContent ?: continue
+            val resolved = expected.resolve(href) ?: continue
+            if (resolved.scheme != expected.scheme || resolved.host != expected.host || resolved.port != expected.port) continue
+            val actualPath = URLDecoder.decode(resolved.encodedPath.trimEnd('/').replace("+", "%2B"), "UTF-8")
+            if (actualPath != expectedPath) continue
+            val propstats = element.getElementsByTagNameNS("DAV:", "propstat")
+            for (p in 0 until propstats.length) {
+                val propstat = propstats.item(p) as? Element ?: continue
+                val status = propstat.getElementsByTagNameNS("DAV:", "status").item(0)?.textContent ?: ""
+                if (!status.contains(" 200 ")) continue
+                propstat.getElementsByTagNameNS("DAV:", "getcontentlength").item(0)?.textContent?.trim()?.toLongOrNull()?.let { return it }
+            }
+        }
+        return null
+    }
+
+    override fun checkConnection() {
         list("")
     }
 
@@ -358,7 +394,7 @@ class WebDavClient(
 
     override fun list(path: String): List<RemoteEntry> = readListing(path, missingIsEmpty = true)
 
-    fun listDirectories(path: String): List<RemoteEntry> = readListing(path, missingIsEmpty = false).filter { it.isDirectory }
+    override fun listDirectories(path: String): List<RemoteEntry> = readListing(path, missingIsEmpty = false).filter { it.isDirectory }
 
     private fun readListing(path: String, missingIsEmpty: Boolean): List<RemoteEntry> {
         val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>"""
