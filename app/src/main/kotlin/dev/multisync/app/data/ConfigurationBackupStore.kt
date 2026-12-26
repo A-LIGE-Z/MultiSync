@@ -67,34 +67,32 @@ internal class ConfigurationBackupStore(private val app: SyncApplication) {
         val apps = backup.apps.map { rule ->
             var enabled = rule.enabled
             var export = rule.exportTreeUri
-            if (rule.packageName == app.packageName) {
-                enabled = false
-                warnings.add("${rule.name}：客户端自身同步已暂停。")
-            } else {
-                try {
-                    val info = app.coordinator.packageInfo(rule.packageName)
-                    val signers = app.coordinator.signers(info).toSet()
-                    if (rule.trustedSigners.isNotEmpty() && signers != rule.trustedSigners.toSet()) {
-                        enabled = false
-                        warnings.add("${rule.name}：本机软件签名与备份不一致，规则已暂停。")
-                    }
-                    if (rule.subscribe && rule.trustedSigners.isEmpty()) {
-                        enabled = false
-                        warnings.add("${rule.name}：未保存受信任签名，请重新选择软件确认。")
-                    }
-                    if (rule.publish && !info.applicationInfo?.splitSourceDirs.isNullOrEmpty()) {
-                        warnings.add("${rule.name}：本机为分包应用，将按 .apks 归档发布。")
-                    }
-                } catch (_: Exception) {
+            val isSelf = rule.packageName == app.packageName
+            val autoInstall = if (isSelf) false else rule.autoInstall
+            val backupPrivateData = if (isSelf) false else rule.backupPrivateData
+            try {
+                val info = app.coordinator.packageInfo(rule.packageName)
+                val signers = app.coordinator.signers(info).toSet()
+                if (rule.trustedSigners.isNotEmpty() && signers != rule.trustedSigners.toSet()) {
                     enabled = false
-                    warnings.add("${rule.name}：本机未安装或无法读取软件，规则已暂停。")
+                    warnings.add("${rule.name}：本机软件签名与备份不一致，规则已暂停。")
                 }
+                if (rule.subscribe && rule.trustedSigners.isEmpty()) {
+                    enabled = false
+                    warnings.add("${rule.name}：未保存受信任签名，请重新选择软件确认。")
+                }
+                if (rule.publish && !info.applicationInfo?.splitSourceDirs.isNullOrEmpty()) {
+                    warnings.add("${rule.name}：本机为分包应用，将按 .apks 归档发布。")
+                }
+            } catch (_: Exception) {
+                enabled = false
+                warnings.add("${rule.name}：本机未安装或无法读取软件，规则已暂停。")
             }
             if (export.isNotBlank() && (!sameDevice || !hasExportPermission(export))) {
                 export = ""
                 warnings.add("${rule.name}：APK 导出目录需重新授权，暂用应用默认目录。")
             }
-            rule.copy(enabled = enabled, exportTreeUri = export)
+            rule.copy(enabled = enabled, exportTreeUri = export, autoInstall = autoInstall, backupPrivateData = backupPrivateData)
         }
         val storage = BackupStorage(app)
         val backups = backup.backups.map { rule ->

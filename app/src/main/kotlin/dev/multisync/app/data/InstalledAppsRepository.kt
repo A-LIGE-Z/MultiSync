@@ -13,7 +13,6 @@ import java.util.Locale
 
 class InstalledAppsRepository(context: Context) {
     private val packageManager = context.packageManager
-    private val ownPackage = context.packageName
     private val iconCache = object : LruCache<String, Bitmap>(8 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
@@ -25,7 +24,6 @@ class InstalledAppsRepository(context: Context) {
         val collator = Collator.getInstance(Locale.getDefault())
         return packages.mapNotNull { info ->
             val applicationInfo = info.applicationInfo ?: return@mapNotNull null
-            if (info.packageName == ownPackage) return@mapNotNull null
             InstalledApp(
                 packageName = info.packageName,
                 label = runCatching { applicationInfo.loadLabel(packageManager).toString() }.getOrDefault(info.packageName),

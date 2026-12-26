@@ -605,11 +605,12 @@ private fun SoftwarePage(rules: List<AppRule>, model: SyncViewModel, add: () -> 
             } else {
                 items(filteredRules, key = { it.id }) { rule ->
                     val isSelected = selectionMode && rule.packageName in selectedPkgs
+                    val ownPackage = LocalContext.current.packageName
                     val cmp = state.comparisons.firstOrNull { it.local.packageName == rule.packageName }
                     val localInstalled = cmp?.local ?: installed.firstOrNull { it.packageName == rule.packageName }
                     val latest = cmp?.latest
                     val remoteMissing = latest == null && state.loaded && !state.loading && state.error.isBlank() && state.problems.isEmpty()
-                    val hasPrivateData = rule.effectiveBackupPrivateData(defaultAppRule) || rule.packageName in state.privateDataPackages
+                    val hasPrivateData = rule.packageName != ownPackage && (rule.effectiveBackupPrivateData(defaultAppRule) || rule.packageName in state.privateDataPackages)
                     val (badgeText, badgeColor) = when {
                         cmp?.relation == VersionRelation.REMOTE_NEWER && cmp.compatibleUpdate != null -> "可更新" to MiuixTheme.colorScheme.primary
                         cmp?.relation == VersionRelation.REMOTE_NEWER -> "有新版" to StatusRed
@@ -2243,6 +2244,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     val saved by model.rules.collectAsStateWithLifecycle()
     val split = apps.firstOrNull { it.packageName == initial.packageName }?.isSplit == true
     val context = LocalContext.current
+    val isSelf = initial.packageName == context.packageName
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) try {
             context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -2252,9 +2254,9 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     val label = apps.firstOrNull { it.packageName == initial.packageName }?.label ?: initial.applicationName.ifBlank { initial.name }
     val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
     LaunchedEffect(initial.id) { rootOk = withContext(Dispatchers.IO) { model.rootAvailable() } }
-    val privateDataValue: Boolean? = if (privateDataTouched || privateData != defaultPrivateData) privateData else null
+    val privateDataValue: Boolean? = if (isSelf) false else if (privateDataTouched || privateData != defaultPrivateData) privateData else null
     EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish,
-        subscribe = subscribe, autoInstall = install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
+        subscribe = subscribe, autoInstall = if (isSelf) false else install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
         backupPrivateData = privateDataValue, privateDataIntervalMinutes = privateIntervalMinutes(intervalText, intervalUnit)), close) }) {
         UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
         UiCard {
@@ -2278,16 +2280,21 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             GroupDivider()
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
-            ToggleRow("自动静默安装更新", install, { install = it }, "需要 Root 授权；关闭时仍可手动下载并通过系统安装器安装（无需 Root）", subscribe)
+            ToggleRow("自动静默安装更新", if (isSelf) false else install, { install = it },
+                if (isSelf) "客户端自身不支持后台静默覆盖安装；下载后可手动安装或通过「设置 → 关于 → 检查更新」升级"
+                else "需要 Root 授权；关闭时仍可手动下载并通过系统安装器安装（无需 Root）",
+                enabled = !isSelf && subscribe)
             GroupDivider()
-            ToggleRow("备份软件私有目录（需 Root）", privateData, { on ->
+            ToggleRow("备份软件私有目录（需 Root）", if (isSelf) false else privateData, { on ->
                 if (!on) { privateData = false; privateDataTouched = true } else {
                     val available = rootOk ?: model.rootAvailable().also { rootOk = it }
                     if (available) { privateData = true; privateDataTouched = true }
                     else { model.toast("该功能需要 Root 权限") }
                 }
-            }, "打包全部私有目录为 .tar.gz 上传到远端（恢复前自动暂存原数据，失败自动回滚）；开启后可在软件卡片右侧图标查看与恢复")
-            if (privateData) {
+            }, if (isSelf) "客户端自身请使用「设置 → 配置备份」导出/导入规则与设置，不支持直接覆盖运行中的私有目录"
+                else "打包全部私有目录为 .tar.gz 上传到远端（恢复前自动暂存原数据，失败自动回滚）；开启后可在软件卡片右侧图标查看与恢复",
+                enabled = !isSelf)
+            if (!isSelf && privateData) {
                 GroupDivider()
                 val intervalEditable = rootOk == true
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).alpha(if (intervalEditable) 1f else 0.45f),
@@ -2322,7 +2329,7 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
             }
         }
         val savedRule = saved.firstOrNull { it.id == initial.id }?.let { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
-        if (privateData && savedRule != null) {
+        if (!isSelf && privateData && savedRule != null) {
             UiCard(padding = PaddingValues(0.dp)) {
                 MenuRow("远端私有目录文件", "查看、上传、下载并恢复此软件的私有目录备份", Icons.Outlined.Folder) { openPrivateData(savedRule) }
             }

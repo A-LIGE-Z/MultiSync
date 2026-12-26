@@ -583,7 +583,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 require(connection.baseUrl.isNotBlank()) { "请先配置 OpenList 连接，再读取远端版本" }
                 val roots = sources.map(::normalizeRemoteDirectory)
                 val localApps = runInterruptible(Dispatchers.IO) { applications.read() }
-                require(localApps.isNotEmpty()) { "未读取到本机应用，请允许获取已安装应用信息后刷新" }
+                require(localApps.any { it.packageName != app.packageName }) { "未读取到本机应用，请允许获取已安装应用信息后刷新" }
                 mutableApps.value = localApps
                 // Display the last good result while checking the current directory listings.
                 val cache = lastVersionsCache?.takeIf { it.key == cacheKey } ?: readVersionsCache(cacheKey)
@@ -1301,7 +1301,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             mutableAppsError.value = ""
             try {
                 mutableApps.value = withContext(Dispatchers.IO) { if (force) applications.invalidateIcons(); applications.read() }
-                if (mutableApps.value.isEmpty()) mutableAppsError.value = "未读取到应用，请在系统权限中允许获取已安装应用信息后刷新"
+                if (mutableApps.value.none { it.packageName != app.packageName }) mutableAppsError.value = "未读取到应用，请在系统权限中允许获取已安装应用信息后刷新"
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { mutableAppsError.value = "无法读取应用列表，请点击刷新重试" }
             finally { mutableAppsLoading.value = false }
@@ -1428,8 +1428,11 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         val base = AppRule(id = UUID.randomUUID().toString(), name = label, packageName = installed.packageName,
             remotePath = "", applicationName = label, followUploadPath = t.followUploadPath)
         val destination = appUploadPath(base, settings.value.softwareUploadPath)
+        val isSelf = installed.packageName == app.packageName
         val rule = base.copy(remotePath = destination, publish = t.publish, subscribe = t.subscribe && signers.isNotEmpty(),
-            autoInstall = t.autoInstall, deleteExportAfterVerify = t.deleteExportAfterVerify, enabled = t.enabled, trustedSigners = signers)
+            autoInstall = if (isSelf) false else t.autoInstall,
+            backupPrivateData = if (isSelf) false else null,
+            deleteExportAfterVerify = t.deleteExportAfterVerify, enabled = t.enabled, trustedSigners = signers)
         withContext(Dispatchers.IO) { dao.putRule(RuleEntity(rule.id, "app", SyncJson.encodeToString(rule))) }
     }
 
@@ -1601,21 +1604,25 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveApp(rule: AppRule, onSaved: () -> Unit) = action {
-        validatePackageName(rule.packageName.trim())
-        require(rule.publish || rule.subscribe || rule.effectiveBackupPrivateData(app.settings.defaultAppRule())) { "请至少选择发布、订阅或私有目录备份" }
-        require(rule.packageName != app.packageName) { "不支持通过规则同步客户端自身，请前往「设置 → 关于 → 检查更新」升级" }
-        val info = withContext(Dispatchers.IO) { app.coordinator.packageInfo(rule.packageName.trim()) }
+        val pkg = rule.packageName.trim()
+        validatePackageName(pkg)
+        val isSelf = pkg == app.packageName
+        val sanitized = if (isSelf) rule.copy(autoInstall = false, backupPrivateData = false) else rule
+        require(sanitized.publish || sanitized.subscribe || sanitized.effectiveBackupPrivateData(app.settings.defaultAppRule())) {
+            if (isSelf) "请至少选择「发布本机版本」或「订阅远端更新」" else "请至少选择发布、订阅或私有目录备份"
+        }
+        val info = withContext(Dispatchers.IO) { app.coordinator.packageInfo(pkg) }
         val signers = app.coordinator.signers(info)
         require(signers.isNotEmpty()) { "无法读取此软件签名" }
-        val label = info.applicationInfo?.loadLabel(app.packageManager)?.toString().orEmpty().ifBlank { rule.applicationName.ifBlank { rule.name } }
-        val named = rule.copy(packageName = rule.packageName.trim(), applicationName = label)
+        val label = info.applicationInfo?.loadLabel(app.packageManager)?.toString().orEmpty().ifBlank { sanitized.applicationName.ifBlank { sanitized.name } }
+        val named = sanitized.copy(packageName = pkg, applicationName = label)
         val path = appUploadPath(named, settings.value.softwareUploadPath)
-        val previous = dao.rules().firstOrNull { it.id == rule.id }?.let { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
-        val legacy = (rule.legacyRemotePaths + previous?.legacyRemotePaths.orEmpty() + listOfNotNull(previous?.remotePath, rule.remotePath))
+        val previous = dao.rules().firstOrNull { it.id == sanitized.id }?.let { runCatching { SyncJson.decodeFromString<AppRule>(it.payload) }.getOrNull() }
+        val legacy = (sanitized.legacyRemotePaths + previous?.legacyRemotePaths.orEmpty() + listOfNotNull(previous?.remotePath, sanitized.remotePath))
             .filter { it.isNotBlank() && it != path }.distinct().takeLast(20)
-        val saved = named.copy(name = rule.name.ifBlank { label },
+        val saved = named.copy(name = sanitized.name.ifBlank { label },
             remotePath = path, legacyRemotePaths = legacy,
-            trustedSigners = rule.trustedSigners.ifEmpty { signers })
+            trustedSigners = sanitized.trustedSigners.ifEmpty { signers })
         require(saved.trustedSigners.toSet() == signers.toSet()) { "本机软件签名已变化，请删除旧规则后重新添加以确认新来源" }
         dao.putRule(RuleEntity(saved.id, "app", SyncJson.encodeToString(saved)))
         if (versionsRequested) loadRemoteVersions(force = true, silent = true)

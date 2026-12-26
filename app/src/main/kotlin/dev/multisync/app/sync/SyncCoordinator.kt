@@ -533,10 +533,10 @@ class SyncCoordinator(private val application: SyncApplication) {
                                     listOf(path),
                                     (listOf(rule.remotePath, path) + rule.legacyRemotePaths).filter(String::isNotBlank),
                                     stats, runId, preloadedCatalog = batchCatalog)
-                            } else if (!resolvedRule.effectiveBackupPrivateData(defaultRule)) {
+                            } else if (!resolvedRule.effectiveBackupPrivateData(defaultRule) || resolvedRule.packageName == application.packageName) {
                                 log(rule.name, "跳过检查", "未开启「发布本机版本」或「订阅远端更新」", runId = runId, scope = SyncScope.APPS)
                             }
-                            if (resolvedRule.effectiveBackupPrivateData(defaultRule)) {
+                            if (resolvedRule.packageName != application.packageName && resolvedRule.effectiveBackupPrivateData(defaultRule)) {
                                 syncPrivateData(resolvedRule, cloud, settings.deviceId, settings.deviceName, stats, runId)
                             }
                         }
@@ -1233,6 +1233,10 @@ class SyncCoordinator(private val application: SyncApplication) {
         check(isReleaseApkPath(release.directory, selected)) { "安装包路径不属于发布目录" }
         if (isApkBundlePath(selected.apkPath)) {
             log(rule.name, "发现更新", "版本 ${selected.versionName} 为 .apks 分包存档，暂不支持后台自动静默安装，请在软件页手动下载安装", runId = runId, scope = SyncScope.APPS)
+            return
+        }
+        if (rule.packageName == application.packageName) {
+            log(rule.name, "发现更新", "版本 ${selected.versionName}，客户端自身不支持后台静默安装，请在软件页手动下载或前往「设置 → 关于 → 检查更新」升级", runId = runId, scope = SyncScope.APPS)
             return
         }
         if (!rule.autoInstall) { log(rule.name, "发现更新", "版本 ${selected.versionName}，自动安装已关闭", runId = runId, scope = SyncScope.APPS); return }

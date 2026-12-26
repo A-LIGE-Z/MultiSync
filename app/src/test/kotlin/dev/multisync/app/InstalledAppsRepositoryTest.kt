@@ -34,7 +34,7 @@ class InstalledAppsRepositoryTest {
         assertTrue(application.isSplit)
         assertFalse(application.isSystem)
     }
-    @Test fun marksSystemApplicationsAndExcludesThisClient() {
+    @Test fun marksSystemApplicationsAndIncludesThisClient() {
         val context = RuntimeEnvironment.getApplication()
         val info = PackageInfo().apply {
             packageName = "org.example.system"
@@ -47,6 +47,6 @@ class InstalledAppsRepositoryTest {
         shadowOf(context.packageManager).installPackage(info)
         val apps = InstalledAppsRepository(context).read()
         assertTrue(apps.single { it.packageName == info.packageName }.isSystem)
-        assertFalse(apps.any { it.packageName == context.packageName })
+        assertTrue(apps.any { it.packageName == context.packageName })
     }
 }

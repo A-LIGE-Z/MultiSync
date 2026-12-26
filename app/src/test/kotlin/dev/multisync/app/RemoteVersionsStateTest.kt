@@ -30,14 +30,14 @@ class RemoteVersionsStateTest {
     @Test fun refreshRereadsInstalledVersionAndRemoteVersionInsteadOfKeepingTheFirstComparison() = catalogFixture { app, model, version ->
         model.loadRemoteVersions()
         awaitRead(model)
-        val first = model.remoteVersions.value.comparisons.single()
+        val first = model.remoteVersions.value.comparisons.single { it.local.packageName == "org.example.versions" }
         assertEquals(VersionRelation.REMOTE_NEWER, first.relation)
         assertEquals(20L, first.latest!!.release.versionCode)
         installApp(app, 30)
         version[0] = 30
         model.loadRemoteVersions(force = true)
         awaitRead(model)
-        val refreshed = model.remoteVersions.value.comparisons.single()
+        val refreshed = model.remoteVersions.value.comparisons.single { it.local.packageName == "org.example.versions" }
         assertEquals(30L, refreshed.local.versionCode)
         assertEquals(30L, refreshed.latest!!.release.versionCode)
         assertEquals(VersionRelation.SAME, refreshed.relation)
@@ -64,7 +64,7 @@ class RemoteVersionsStateTest {
             }
             assertTrue(job.isCompleted)
             assertTrue(model.remoteVersions.value.checkedAt > checkedAt)
-            assertEquals(30L, model.remoteVersions.value.comparisons.single().latest!!.release.versionCode)
+            assertEquals(30L, model.remoteVersions.value.comparisons.single { it.local.packageName == "org.example.versions" }.latest!!.release.versionCode)
         } finally { scope.cancel() }
     }
 
@@ -155,7 +155,7 @@ class RemoteVersionsStateTest {
 
     @Test fun anEmptyPackageListDoesNotMisreportThatRemoteSoftwareIsAbsent() {
         val application = RuntimeEnvironment.getApplication() as SyncApplication
-        assertTrue(InstalledAppsRepository(application).read().isEmpty())
+        assertTrue(InstalledAppsRepository(application).read().all { it.packageName == application.packageName })
         application.settings.save(application.settings.state.value.copy(baseUrl = "http://127.0.0.1:1/dav/", allowHttp = true), null)
         val model = SyncViewModel(application)
         val store = ViewModelStore().apply { put("versions", model) }
