@@ -32,8 +32,7 @@ internal class ConfigurationBackupStore(private val app: SyncApplication) {
         val backup = ConfigurationBackup(createdAt = System.currentTimeMillis(), sourceDeviceId = settings.deviceId,
             settings = BackupSettings(settings.baseUrl, settings.username, settings.deviceName, settings.intervalMinutes,
                 settings.unmeteredOnly, settings.allowHttp, settings.theme, settings.softwareUploadPath, settings.fileUploadPath, settings.sshEnabled,
-                settings.autoInstallDownloads, settings.verifyMode, settings.maxRemoteApkVersions, settings.maxPrivateDataBackups,
-                settings.privateDataCompression, settings.privateDataUserId),
+                settings.autoInstallDownloads),
             apps = rules.filter { it.kind == "app" }.map { SyncJson.decodeFromString<AppRule>(it.payload) },
             backups = rules.filter { it.kind == "backup" }.map { SyncJson.decodeFromString<BackupRule>(it.payload) },
             credentials = if (includeCredentials) BackupCredentials(app.settings.password(),
@@ -64,12 +63,7 @@ internal class ConfigurationBackupStore(private val app: SyncApplication) {
             intervalMinutes = source.intervalMinutes, unmeteredOnly = source.unmeteredOnly, allowHttp = source.allowHttp,
             theme = source.theme, softwareUploadPath = normalizeRemoteDirectory(source.softwareUploadPath),
             fileUploadPath = normalizeRemoteDirectory(source.fileUploadPath), sshEnabled = source.sshEnabled && tunnelValid,
-            autoInstallDownloads = source.autoInstallDownloads,
-            verifyMode = source.verifyMode,
-            maxRemoteApkVersions = source.maxRemoteApkVersions,
-            maxPrivateDataBackups = source.maxPrivateDataBackups,
-            privateDataCompression = source.privateDataCompression,
-            privateDataUserId = source.privateDataUserId)
+            autoInstallDownloads = source.autoInstallDownloads)
         val apps = backup.apps.map { rule ->
             var enabled = rule.enabled
             var export = rule.exportTreeUri

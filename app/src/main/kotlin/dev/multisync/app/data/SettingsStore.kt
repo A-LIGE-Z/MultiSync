@@ -44,12 +44,6 @@ data class Settings(
     val weeklyHour: Int = 8,
     val weeklyMinute: Int = 0,
     val updateProxies: String = DEFAULT_UPDATE_PROXIES,
-    val verifyMode: String = "strict",
-    val maxRemoteApkVersions: Int = 0,
-    val maxPrivateDataBackups: Int = 0,
-    val privateDataCompression: String = "gzip",
-    val privateDataUserId: Int = 0,
-    val hasPrivateDataPassword: Boolean = false,
 )
 
 internal class ConnectionSnapshot(val settings: Settings, val password: String, val tunnel: SshTunnelConfig?) {
@@ -99,12 +93,6 @@ class SettingsStore(context: Context) {
             weeklyHour = preferences.getInt("weekly_hour", 8).coerceIn(0, 23),
             weeklyMinute = preferences.getInt("weekly_minute", 0).coerceIn(0, 59),
             updateProxies = preferences.getString("update_proxies", DEFAULT_UPDATE_PROXIES) ?: DEFAULT_UPDATE_PROXIES,
-            verifyMode = (preferences.getString("verify_mode", "strict") ?: "strict").let { if (it == "fast") "fast" else "strict" },
-            maxRemoteApkVersions = preferences.getInt("max_remote_apk_versions", 0).coerceIn(0, 50),
-            maxPrivateDataBackups = preferences.getInt("max_private_data_backups", 0).coerceIn(0, 50),
-            privateDataCompression = (preferences.getString("private_data_compression", "gzip") ?: "gzip").let { if (it == "none") "none" else "gzip" },
-            privateDataUserId = preferences.getInt("private_data_user_id", 0).coerceIn(0, 9999),
-            hasPrivateDataPassword = !preferences.getString("private_data_password", null).isNullOrEmpty(),
         )
     }
 
@@ -134,32 +122,10 @@ class SettingsStore(context: Context) {
             .putInt("weekly_hour", settings.weeklyHour)
             .putInt("weekly_minute", settings.weeklyMinute)
             .putString("update_proxies", settings.updateProxies)
-            .putString("verify_mode", if (settings.verifyMode == "fast") "fast" else "strict")
-            .putInt("max_remote_apk_versions", settings.maxRemoteApkVersions.coerceIn(0, 50))
-            .putInt("max_private_data_backups", settings.maxPrivateDataBackups.coerceIn(0, 50))
-            .putString("private_data_compression", if (settings.privateDataCompression == "none") "none" else "gzip")
-            .putInt("private_data_user_id", settings.privateDataUserId.coerceIn(0, 9999))
         if (!newPassword.isNullOrEmpty()) {
             editor.putString("password", seal(newPassword))
         }
         check(editor.commit()) { "设置保存失败" }
-        mutable.value = load()
-    }
-
-    fun privateDataPassword(): String {
-        val encrypted = preferences.getString("private_data_password", null) ?: return ""
-        return runCatching { unseal(encrypted) }.getOrDefault("")
-    }
-
-    @Synchronized fun savePrivateDataPassword(password: String?) {
-        val editor = preferences.edit()
-        if (password.isNullOrEmpty()) {
-            editor.remove("private_data_password")
-        } else {
-            require(password.length in 4..1024) { "加密密码需为 4～1024 个字符" }
-            editor.putString("private_data_password", seal(password))
-        }
-        check(editor.commit()) { "私有目录加密密码保存失败" }
         mutable.value = load()
     }
 
@@ -268,11 +234,6 @@ class SettingsStore(context: Context) {
             "theme" to value.theme, "software_upload_path" to normalizeRemoteDirectory(value.softwareUploadPath),
             "file_upload_path" to normalizeRemoteDirectory(value.fileUploadPath), "ssh_enabled" to value.sshEnabled,
             "auto_install_downloads" to value.autoInstallDownloads,
-            "verify_mode" to (if (value.verifyMode == "fast") "fast" else "strict"),
-            "max_remote_apk_versions" to value.maxRemoteApkVersions.coerceIn(0, 50),
-            "max_private_data_backups" to value.maxPrivateDataBackups.coerceIn(0, 50),
-            "private_data_compression" to (if (value.privateDataCompression == "none") "none" else "gzip"),
-            "private_data_user_id" to value.privateDataUserId.coerceIn(0, 9999),
         ))
         if (defaultAppRule != null) {
             values["default_app_rule"] = SyncJson.encodeToString(defaultAppRule)

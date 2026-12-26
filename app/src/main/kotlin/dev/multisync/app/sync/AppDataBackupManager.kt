@@ -160,7 +160,6 @@ object AppDataBackupManager {
         deviceName: String,
         createdAt: Long = System.currentTimeMillis(),
         compressed: Boolean = true,
-        encryptionPassword: String? = null,
         userId: Int = 0,
         onStage: (String) -> Unit = {},
     ): PackedPrivateData = withContext(Dispatchers.IO) {
@@ -169,9 +168,8 @@ object AppDataBackupManager {
         check(RootShell.check()) { "需要 Root 权限（请在设置授予本应用 Root）" }
         val targetUserId = userId.coerceAtLeast(0)
         val activeSections = sectionsForUser(targetUserId)
-        val encrypt = !encryptionPassword.isNullOrEmpty()
         val estimatedBytes = runCatching { estimatePrivateDataBytes(packageName, targetUserId) }.getOrDefault(0L)
-        val requiredBytes = maxOf(64L * 1024 * 1024, estimatedBytes * (if (encrypt) 3L else 2L) + 64L * 1024 * 1024)
+        val requiredBytes = maxOf(64L * 1024 * 1024, estimatedBytes * 2L + 64L * 1024 * 1024)
         check(StatFs(context.cacheDir.path).availableBytes >= requiredBytes) { "本地暂存空间不足，请清理存储后重试" }
 
         val stage = File(context.cacheDir, "private-data-pack-${UUID.randomUUID()}").apply { mkdirs() }
@@ -179,11 +177,9 @@ object AppDataBackupManager {
             applicationName = label.ifBlank { packageName },
             timestamp = formatPrivateDataTimestamp(createdAt),
             compressed = compressed,
-            encrypted = encrypt,
         )
         val tarExt = if (compressed) ".tar.gz" else ".tar"
-        val rawOutFile = File(context.cacheDir, "private-data-${UUID.randomUUID()}$tarExt")
-        val finalOutFile = if (encrypt) File(context.cacheDir, "private-data-${UUID.randomUUID()}$tarExt.enc") else rawOutFile
+        val outFile = File(context.cacheDir, "private-data-${UUID.randomUUID()}$tarExt")
         val ownUid = Process.myUid()
         try {
             onStage("停止目标应用以确保数据一致")
@@ -229,7 +225,6 @@ object AppDataBackupManager {
                 deviceName = deviceName,
                 createdAt = createdAt,
                 compressed = compressed,
-                encrypted = encrypt,
                 userId = targetUserId,
             )
             File(stage, "manifest.json").writeText(SyncJson.encodeToString(manifest))
@@ -238,35 +233,23 @@ object AppDataBackupManager {
             val entriesArg = (listOf("manifest.json") + packedSections.map { "$it.tar" }).joinToString(" ") { q(it) }
             val tarCreateFlags = if (compressed) "-czf" else "-cf"
             val compress = RootShell.run(
-                "tar $tarCreateFlags ${q(rawOutFile.absolutePath)} -C ${q(stage.absolutePath)} $entriesArg && " +
-                    "chown $ownUid:$ownUid ${q(rawOutFile.absolutePath)} && chmod 600 ${q(rawOutFile.absolutePath)}",
+                "tar $tarCreateFlags ${q(outFile.absolutePath)} -C ${q(stage.absolutePath)} $entriesArg && " +
+                    "chown $ownUid:$ownUid ${q(outFile.absolutePath)} && chmod 600 ${q(outFile.absolutePath)}",
                 600
             )
-            check(compress.code == 0 && rawOutFile.isFile && rawOutFile.length() > 0) {
+            check(compress.code == 0 && outFile.isFile && outFile.length() > 0) {
                 "打包私有目录归档失败：${compress.output.take(200).ifBlank { "归档生成失败" }}"
             }
 
             onStage("校验归档完整性")
             val tarListFlags = if (compressed) "-tzvf" else "-tvf"
-            val testArchive = RootShell.run("tar $tarListFlags ${q(rawOutFile.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
+            val testArchive = RootShell.run("tar $tarListFlags ${q(outFile.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
             check(testArchive.code == 0) { "归档完整性自检失败：${testArchive.output.take(200)}" }
             validateTarVerboseEntries(testArchive.output.lineSequence().toList(), allowedOuterEntries)
 
-            if (encrypt) {
-                onStage("加密私有目录归档 (AES-256-GCM)")
-                val chars = encryptionPassword.toCharArray()
-                try {
-                    PrivateDataCrypto.encryptFile(rawOutFile, finalOutFile, chars)
-                } finally {
-                    chars.fill('\u0000')
-                    rawOutFile.delete()
-                }
-            }
-
-            PackedPrivateData(finalOutFile, archiveName, manifest, digest(finalOutFile))
+            PackedPrivateData(outFile, archiveName, manifest, digest(outFile))
         } catch (exception: Exception) {
-            rawOutFile.delete()
-            finalOutFile.delete()
+            outFile.delete()
             throw exception
         } finally {
             RootShell.run("rm -rf ${q(stage.absolutePath)}", 30)
@@ -275,14 +258,13 @@ object AppDataBackupManager {
     }
 
     /**
-     * Restores a verified `.tar.gz`, `.tar`, `.tar.gz.enc`, or `.tar.enc` private data archive
+     * Restores a verified `.tar.gz` or `.tar` private data archive
      * for [expectedPackageName] (supporting both main user 0 and Dual Apps / Work Profile user IDs).
      */
     suspend fun restoreArchive(
         context: Context,
         archiveFile: File,
         expectedPackageName: String,
-        encryptionPassword: String? = null,
         targetUserIdOverride: Int? = null,
         onStage: (String) -> Unit = {},
     ): PrivateDataManifest = withContext(Dispatchers.IO) {
@@ -299,35 +281,19 @@ object AppDataBackupManager {
 
         val ownUid = Process.myUid()
         val stage = File(context.cacheDir, "private-data-restore-${UUID.randomUUID()}").apply { mkdirs() }
-        var decryptedTemp: File? = null
         try {
-            val workingArchive = if (PrivateDataCrypto.isEncryptedArchive(archiveFile)) {
-                require(!encryptionPassword.isNullOrEmpty()) { "此私有目录备份已加密，请先输入或设置加密密码" }
-                onStage("解密私有目录归档")
-                val decrypted = File(context.cacheDir, "private-data-dec-${UUID.randomUUID()}.tar")
-                decryptedTemp = decrypted
-                val chars = encryptionPassword.toCharArray()
-                try {
-                    PrivateDataCrypto.decryptFile(archiveFile, decrypted, chars)
-                } finally {
-                    chars.fill('\u0000')
-                }
-                decrypted
-            } else {
-                archiveFile
-            }
-            val gzipped = isGzipArchive(workingArchive)
+            val gzipped = isGzipArchive(archiveFile)
             val outerListFlag = if (gzipped) "-tzvf" else "-tvf"
             val outerExtractFlag = if (gzipped) "-xzf" else "-xf"
 
             onStage("检查归档结构")
-            val outerList = RootShell.run("tar $outerListFlag ${q(workingArchive.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
+            val outerList = RootShell.run("tar $outerListFlag ${q(archiveFile.absolutePath)}", 120, maxOutputChars = 64 * 1024, failOnTruncate = true)
             check(outerList.code == 0) { "无法读取归档内容：${outerList.output.take(200)}" }
             validateTarVerboseEntries(outerList.output.lineSequence().toList(), allowedOuterEntries)
 
             onStage("解包归档元数据")
             val extractOuter = RootShell.run(
-                "tar $outerExtractFlag ${q(workingArchive.absolutePath)} -C ${q(stage.absolutePath)} && " +
+                "tar $outerExtractFlag ${q(archiveFile.absolutePath)} -C ${q(stage.absolutePath)} && " +
                     "chown $ownUid:$ownUid ${q(File(stage, "manifest.json").absolutePath)}",
                 300
             )
@@ -419,7 +385,6 @@ object AppDataBackupManager {
             onStage("私有目录恢复完成")
             manifest
         } finally {
-            decryptedTemp?.delete()
             RootShell.run("rm -rf ${q(stage.absolutePath)}", 30)
             stage.deleteRecursively()
         }

@@ -24,11 +24,6 @@ data class BackupSettings(
     val theme: String = "system", val softwareUploadPath: String = "多端同步/apps",
     val fileUploadPath: String = "多端同步/backups", val sshEnabled: Boolean = false,
     val autoInstallDownloads: Boolean = true,
-    val verifyMode: String = "strict",
-    val maxRemoteApkVersions: Int = 0,
-    val maxPrivateDataBackups: Int = 0,
-    val privateDataCompression: String = "gzip",
-    val privateDataUserId: Int = 0,
 )
 
 @Serializable

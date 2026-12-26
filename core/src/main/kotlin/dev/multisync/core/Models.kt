@@ -60,10 +60,30 @@ data class AppRule(
     val legacyRemotePaths: List<String> = emptyList(),
     val backupPrivateData: Boolean? = null,
     val privateDataIntervalMinutes: Long = 0,
+    val verifyMode: String? = null,
+    val maxRemoteApkVersions: Int? = null,
+    val maxPrivateDataBackups: Int? = null,
+    val privateDataCompression: String? = null,
+    val privateDataUserId: Int? = null,
 )
 
 fun AppRule.effectiveBackupPrivateData(defaultRule: AppRule?): Boolean =
     backupPrivateData ?: (defaultRule?.backupPrivateData == true)
+
+fun AppRule.effectiveVerifyMode(defaultRule: AppRule?): String =
+    (verifyMode ?: defaultRule?.verifyMode).let { if (it == "fast") "fast" else "strict" }
+
+fun AppRule.effectiveMaxRemoteApkVersions(defaultRule: AppRule?): Int =
+    (maxRemoteApkVersions ?: defaultRule?.maxRemoteApkVersions ?: 0).coerceIn(0, 50)
+
+fun AppRule.effectiveMaxPrivateDataBackups(defaultRule: AppRule?): Int =
+    (maxPrivateDataBackups ?: defaultRule?.maxPrivateDataBackups ?: 0).coerceIn(0, 50)
+
+fun AppRule.effectivePrivateDataCompression(defaultRule: AppRule?): String =
+    (privateDataCompression ?: defaultRule?.privateDataCompression).let { if (it == "none") "none" else "gzip" }
+
+fun AppRule.effectivePrivateDataUserId(defaultRule: AppRule?): Int =
+    (privateDataUserId ?: defaultRule?.privateDataUserId ?: 0).coerceIn(0, 9999)
 
 @Serializable
 data class BackupRule(

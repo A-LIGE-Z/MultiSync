@@ -96,6 +96,11 @@ import dev.multisync.core.applicationFolderName
 import dev.multisync.core.appUploadPath
 import dev.multisync.core.backupUploadPath
 import dev.multisync.core.effectiveBackupPrivateData
+import dev.multisync.core.effectiveMaxPrivateDataBackups
+import dev.multisync.core.effectiveMaxRemoteApkVersions
+import dev.multisync.core.effectivePrivateDataCompression
+import dev.multisync.core.effectivePrivateDataUserId
+import dev.multisync.core.effectiveVerifyMode
 import dev.multisync.core.isSftpUrl
 import java.io.File
 import java.text.SimpleDateFormat
@@ -1595,48 +1600,20 @@ private fun DeployGuidePage() {
 private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
     val settings by model.settings.collectAsStateWithLifecycle()
     var pendingRestore by remember { mutableStateOf<Pair<AppRule, RemotePrivateDataBackup>?>(null) }
-    var restorePassword by remember { mutableStateOf("") }
     pendingRestore?.let { (targetRule, targetBackup) ->
         val rec = targetBackup.record
-        val needsManualPassword = rec.encrypted && !settings.hasPrivateDataPassword
-        Dialog(onDismissRequest = { pendingRestore = null; restorePassword = "" }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Column(Modifier.fillMaxWidth(0.92f).clip(RoundedCornerShape(22.dp)).background(MiuixTheme.colorScheme.surface)
-                .padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AppText("恢复 ${targetRule.name} 私有目录", size = 17.sp, weight = FontWeight.SemiBold, maxLines = 2)
-                AppText(
-                    "将下载并校验 ${rec.archiveName}，停止本机应用并先暂存当前数据（失败自动回滚），再恢复私有目录（${rec.sections.joinToString("/")}）并修正权限与 SELinux。" +
-                        if (rec.userId > 0) "目标用户空间：#${rec.userId}。" else "",
-                    size = 13.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    maxLines = 10,
-                )
-                if (rec.encrypted) {
-                    EditField(
-                        label = "解密密码（AES-256-GCM）",
-                        value = restorePassword,
-                        onChange = { restorePassword = it },
-                        hint = if (settings.hasPrivateDataPassword) "留空则使用本机已保存的加密密码" else "请输入备份时设置的加密密码",
-                        keyboardType = KeyboardType.Password,
-                        password = true,
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ActionButton("取消", { pendingRestore = null; restorePassword = "" }, Modifier.weight(1f), compact = true, primary = false)
-                    ActionButton(
-                        "下载并恢复",
-                        {
-                            val pwd = restorePassword.takeIf { it.isNotEmpty() }
-                            model.restorePrivateData(targetRule, targetBackup, pwd)
-                            pendingRestore = null
-                            restorePassword = ""
-                        },
-                        Modifier.weight(1f),
-                        compact = true,
-                        enabled = !needsManualPassword || restorePassword.isNotEmpty(),
-                    )
-                }
-            }
-        }
+        MiuixConfirmDialog(
+            show = true,
+            title = "恢复 ${targetRule.name} 私有目录",
+            message = "将下载并校验 ${rec.archiveName}，停止本机应用并先暂存当前数据（失败自动回滚），再恢复私有目录（${rec.sections.joinToString("/")}）并修正权限与 SELinux。" +
+                if (rec.userId > 0) "目标用户空间：#${rec.userId}。" else "",
+            confirmText = "下载并恢复",
+            onConfirm = {
+                model.restorePrivateData(targetRule, targetBackup)
+                pendingRestore = null
+            },
+            onDismiss = { pendingRestore = null },
+        )
     }
     var selectedPrivateKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDeletePrivate by remember { mutableStateOf<List<RemotePrivateDataBackup>?>(null) }
@@ -1677,7 +1654,7 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                     AppText("本机当前版本：${versionLabel(localApp.versionName, localApp.versionCode)}", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
                 Spacer(Modifier.height(6.dp))
-                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一 .tar.gz 上传，需 Root 权限；恢复前会先预检空间与归档安全、暂存原目录以便失败自动回滚，再停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+                AppText("打包全部私有目录（user/user_de/Android/data/obb/media）为单一归档（.tar.gz 或无压缩 .tar）上传，需 Root 权限；恢复前会先预检空间与归档安全、暂存原目录以便失败自动回滚，再停止应用并修正属主与 SELinux。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
                 Spacer(Modifier.height(12.dp))
                 ActionButton(
                     if (state.busy) "处理中…" else "立即备份并上传全部私有目录",
@@ -1733,10 +1710,9 @@ private fun AppPrivateDataPage(rule: AppRule, model: SyncViewModel) {
                         AppText("已选中", size = 11.sp, color = MiuixTheme.colorScheme.primary)
                     }
                     AppText(rec.archiveName, weight = FontWeight.SemiBold, maxLines = 2)
-                    if (rec.encrypted || !rec.compressed || rec.userId > 0) {
+                    if (!rec.compressed || rec.userId > 0) {
                         Spacer(Modifier.height(5.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (rec.encrypted) StatusPill("AES-256 加密", MiuixTheme.colorScheme.primary)
                             if (!rec.compressed) StatusPill("极速无压缩", StatusAmber)
                             if (rec.userId > 0) StatusPill("用户 #${rec.userId}", StatusGreen)
                         }
@@ -2199,25 +2175,38 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
     var follow by rememberSaveable { mutableStateOf(initial.followUploadPath) }
     var enabled by rememberSaveable { mutableStateOf(initial.enabled) }
     var privateData by rememberSaveable { mutableStateOf(initial.backupPrivateData == true) }
+    var verifyMode by rememberSaveable { mutableStateOf(initial.effectiveVerifyMode(null)) }
+    var maxApkVersions by rememberSaveable { mutableStateOf(initial.effectiveMaxRemoteApkVersions(null)) }
+    var maxPrivateBackups by rememberSaveable { mutableStateOf(initial.effectiveMaxPrivateDataBackups(null)) }
+    var privateCompression by rememberSaveable { mutableStateOf(initial.effectivePrivateDataCompression(null)) }
+    var privateUserId by rememberSaveable { mutableStateOf(initial.effectivePrivateDataUserId(null)) }
     val settings by model.settings.collectAsStateWithLifecycle()
     var softwarePath by rememberSaveable(settings.softwareUploadPath) { mutableStateOf(settings.softwareUploadPath) }
     var choosingDefaultDir by rememberSaveable { mutableStateOf(false) }
     EditorLayout("保存默认规则", {
-        model.saveDefaultAppRule(initial.copy(publish = publish, subscribe = subscribe, autoInstall = install,
-            deleteExportAfterVerify = cleanup, followUploadPath = follow, enabled = enabled, backupPrivateData = privateData))
+        model.saveDefaultAppRule(initial.copy(
+            publish = publish, subscribe = subscribe, autoInstall = install,
+            deleteExportAfterVerify = cleanup, followUploadPath = follow, enabled = enabled,
+            backupPrivateData = privateData,
+            verifyMode = verifyMode,
+            maxRemoteApkVersions = maxApkVersions,
+            maxPrivateDataBackups = maxPrivateBackups,
+            privateDataCompression = privateCompression,
+            privateDataUserId = privateUserId,
+        ))
         if (softwarePath != settings.softwareUploadPath) model.savePreferences(settings.copy(softwareUploadPath = softwarePath))
         close()
     }) {
         UiCard {
             AppText("说明", weight = FontWeight.Medium)
             Spacer(Modifier.height(6.dp))
-            AppText("这里的选项是「添加软件」时使用的默认规则。在添加软件的列表里，右侧开关直接打开，就会按这里的默认规则立即创建软件规则；若想自定义，点该软件的图标/列表项进入原来的软件规则编辑页单独设置。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("这里的选项是「添加软件」时使用的默认规则。未单独覆盖高级策略的已有软件规则也会自动继承这里的上传校验、保留份数与私有目录选项；需要个性化时可在单条软件规则页覆盖。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
         SectionLabel("默认上传目录")
         UiCard {
             UploadDirectoryField("默认软件上传目录", softwarePath, { softwarePath = it }, { choosingDefaultDir = true })
             Spacer(Modifier.height(4.dp))
-            AppText("未单独设置远端目录的软件规则会使用此目录（与「OpenList 连接 → 软件上传目录」是同一项，改动两处同步）。单条规则可在规则编辑页覆盖。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
+            AppText("未单独设置远端目录的软件规则会使用此目录（与「连接配置 → 软件上传目录」是同一项，改动两处同步）。单条规则可在规则编辑页覆盖。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 4)
         }
         SectionLabel("默认同步方式")
         UiCard(padding = PaddingValues(0.dp)) {
@@ -2225,9 +2214,58 @@ private fun DefaultAppRulePage(model: SyncViewModel, close: () -> Unit) {
             GroupDivider()
             ToggleRow("订阅远端更新", subscribe, { subscribe = it })
             GroupDivider()
-            ToggleRow("自动静默安装更新", install, { install = it }, "开启后自动静默安装下载的安装包，需要 Root 权限；点击下载记录卡片可拉起系统安装器（无需 Root）", subscribe)
+            ToggleRow("自动静默安装更新", install, { install = it }, "支持 Root 或 Shizuku（免 Root）自动静默安装；关闭时仍可通过系统安装器手动安装", subscribe)
             GroupDivider()
-            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录为 .tar.gz 上传，并在软件卡片右侧显示管理入口")
+            ToggleRow("备份软件私有目录（需 Root）", privateData, { privateData = it }, "开启后，软件检查时自动打包全部私有目录上传，并在软件卡片右侧显示管理入口")
+        }
+        SectionLabel("上传校验与保留份数")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("上传后校验策略", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "strict" to "完整回读 SHA-256",
+                    right = "fast" to "快速校验（免全量回读）",
+                    selected = verifyMode,
+                    onChange = { verifyMode = it },
+                )
+                AppText(
+                    if (verifyMode == "fast") "快速校验仅核验远端文件大小（免去大文件二次下载，公网提速明显）。"
+                    else "严格模式：每次上传后全量回读远端文件校验 SHA-256，安全性最高。",
+                    size = 11.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 3,
+                )
+                GroupDivider()
+                AppText("远端历史 APK 保留份数", size = 13.sp, weight = FontWeight.Medium)
+                RetentionCountSelector(maxApkVersions) { maxApkVersions = it }
+                AppText("每次发布新版本后，自动清理该软件超出份数的最旧远端安装包（不限为永久保留）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                GroupDivider()
+                AppText("远端私有目录备份保留份数", size = 13.sp, weight = FontWeight.Medium)
+                RetentionCountSelector(maxPrivateBackups) { maxPrivateBackups = it }
+                AppText("每次成功上传私有目录备份后，自动清理该软件超出份数的最旧快照。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+            }
+        }
+        SectionLabel("私有目录高级选项（Root）")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("归档压缩方式", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "gzip" to "Gzip 压缩 (.tar.gz)",
+                    right = "none" to "极速无压缩 (.tar)",
+                    selected = privateCompression,
+                    onChange = { privateCompression = it },
+                )
+                AppText("大体积应用选「极速无压缩」可大幅缩短打包与恢复耗时。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                GroupDivider()
+                AppText("目标 Android 用户空间", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "0" to "主用户 (0)",
+                    right = "999" to "应用双开 (999)",
+                    selected = if (privateUserId == 999) "999" else "0",
+                    onChange = { privateUserId = it.toIntOrNull() ?: 0 },
+                )
+                AppText("支持小米应用双开（User 999）私有目录备份与恢复，默认主用户 0。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+            }
         }
         UiCard(padding = PaddingValues(0.dp)) {
             ToggleRow("跟随配置上传目录", follow, { follow = it })
@@ -2279,6 +2317,11 @@ private fun privateIntervalMinutes(text: String, unit: String): Long {
 private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit, openPrivateData: (AppRule) -> Unit = {}) {
     val defaultAppRule by model.defaultAppRule.collectAsStateWithLifecycle()
     val defaultPrivateData = defaultAppRule?.backupPrivateData == true
+    val defaultVerifyMode = defaultAppRule?.effectiveVerifyMode(null) ?: "strict"
+    val defaultMaxApkVersions = defaultAppRule?.effectiveMaxRemoteApkVersions(null) ?: 0
+    val defaultMaxPrivateBackups = defaultAppRule?.effectiveMaxPrivateDataBackups(null) ?: 0
+    val defaultPrivateCompression = defaultAppRule?.effectivePrivateDataCompression(null) ?: "gzip"
+    val defaultPrivateUserId = defaultAppRule?.effectivePrivateDataUserId(null) ?: 0
     var name by rememberSaveable { mutableStateOf(initial.name) }
     var remote by rememberSaveable { mutableStateOf(initial.remotePath) }
     var followPath by rememberSaveable { mutableStateOf(initial.followUploadPath) }
@@ -2290,6 +2333,16 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     var cleanup by rememberSaveable { mutableStateOf(initial.deleteExportAfterVerify) }
     var privateData by rememberSaveable(initial.id, defaultPrivateData) { mutableStateOf(initial.effectiveBackupPrivateData(defaultAppRule)) }
     var privateDataTouched by rememberSaveable(initial.id) { mutableStateOf(initial.backupPrivateData != null) }
+    var verifyMode by rememberSaveable(initial.id, defaultVerifyMode) { mutableStateOf(initial.effectiveVerifyMode(defaultAppRule)) }
+    var verifyModeTouched by rememberSaveable(initial.id) { mutableStateOf(initial.verifyMode != null) }
+    var maxApkVersions by rememberSaveable(initial.id, defaultMaxApkVersions) { mutableStateOf(initial.effectiveMaxRemoteApkVersions(defaultAppRule)) }
+    var maxApkTouched by rememberSaveable(initial.id) { mutableStateOf(initial.maxRemoteApkVersions != null) }
+    var maxPrivateBackups by rememberSaveable(initial.id, defaultMaxPrivateBackups) { mutableStateOf(initial.effectiveMaxPrivateDataBackups(defaultAppRule)) }
+    var maxPrivateTouched by rememberSaveable(initial.id) { mutableStateOf(initial.maxPrivateDataBackups != null) }
+    var privateCompression by rememberSaveable(initial.id, defaultPrivateCompression) { mutableStateOf(initial.effectivePrivateDataCompression(defaultAppRule)) }
+    var privateCompressionTouched by rememberSaveable(initial.id) { mutableStateOf(initial.privateDataCompression != null) }
+    var privateUserId by rememberSaveable(initial.id, defaultPrivateUserId) { mutableStateOf(initial.effectivePrivateDataUserId(defaultAppRule)) }
+    var privateUserIdTouched by rememberSaveable(initial.id) { mutableStateOf(initial.privateDataUserId != null) }
     val initialInterval = privateIntervalDisplay(initial.privateDataIntervalMinutes)
     var intervalText by rememberSaveable(initial.id) { mutableStateOf(initialInterval.first) }
     var intervalUnit by rememberSaveable(initial.id) { mutableStateOf(initialInterval.second) }
@@ -2312,9 +2365,16 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
     val destination = appUploadPath(initial.copy(remotePath = remote, followUploadPath = followPath, applicationName = label), settings.softwareUploadPath)
     LaunchedEffect(initial.id) { rootOk = withContext(Dispatchers.IO) { model.rootAvailable() } }
     val privateDataValue: Boolean? = if (isSelf) false else if (privateDataTouched || privateData != defaultPrivateData) privateData else null
+    val verifyModeValue: String? = if (verifyModeTouched || verifyMode != defaultVerifyMode) verifyMode else null
+    val maxApkValue: Int? = if (maxApkTouched || maxApkVersions != defaultMaxApkVersions) maxApkVersions else null
+    val maxPrivateValue: Int? = if (maxPrivateTouched || maxPrivateBackups != defaultMaxPrivateBackups) maxPrivateBackups else null
+    val compressionValue: String? = if (privateCompressionTouched || privateCompression != defaultPrivateCompression) privateCompression else null
+    val userIdValue: Int? = if (privateUserIdTouched || privateUserId != defaultPrivateUserId) privateUserId else null
     EditorLayout("保存规则", { model.saveApp(initial.copy(name = name, remotePath = destination, followUploadPath = followPath, publish = publish,
         subscribe = subscribe, autoInstall = if (isSelf) false else install, enabled = enabled, exportTreeUri = export, deleteExportAfterVerify = cleanup,
-        backupPrivateData = privateDataValue, privateDataIntervalMinutes = privateIntervalMinutes(intervalText, intervalUnit)), close) }) {
+        backupPrivateData = privateDataValue, privateDataIntervalMinutes = privateIntervalMinutes(intervalText, intervalUnit),
+        verifyMode = verifyModeValue, maxRemoteApkVersions = maxApkValue, maxPrivateDataBackups = maxPrivateValue,
+        privateDataCompression = compressionValue, privateDataUserId = userIdValue), close) }) {
         UiCard(padding = PaddingValues(14.dp)) { ApplicationIdentity(model, initial.packageName, initial.name) }
         UiCard {
             ToggleRow("跟随配置上传目录", followPath, { if (!it) remote = destination; followPath = it })
@@ -2372,6 +2432,53 @@ private fun AppEditor(initial: AppRule, model: SyncViewModel, close: () -> Unit,
                 AppText(if (intervalEditable) "只有距上次成功备份超过该间隔才随检查备份；手动「立即备份」不受限制。"
                     else "该功能需要 Root 权限。", Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                     size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 3)
+                GroupDivider()
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AppText("私有目录归档压缩方式", size = 13.sp, weight = FontWeight.Medium)
+                    BinaryChoiceRow(
+                        left = "gzip" to "Gzip 压缩 (.tar.gz)",
+                        right = "none" to "极速无压缩 (.tar)",
+                        selected = privateCompression,
+                        onChange = { privateCompression = it; privateCompressionTouched = true },
+                    )
+                    AppText("大体积应用选「极速无压缩」可显著缩短打包与恢复耗时。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    GroupDivider()
+                    AppText("目标 Android 用户空间", size = 13.sp, weight = FontWeight.Medium)
+                    BinaryChoiceRow(
+                        left = "0" to "主用户 (0)",
+                        right = "999" to "应用双开 (999)",
+                        selected = if (privateUserId == 999) "999" else "0",
+                        onChange = { privateUserId = it.toIntOrNull() ?: 0; privateUserIdTouched = true },
+                    )
+                    AppText("支持小米应用双开（User 999）私有目录备份与恢复，默认主用户 0。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                    GroupDivider()
+                    AppText("远端私有目录备份保留份数", size = 13.sp, weight = FontWeight.Medium)
+                    RetentionCountSelector(maxPrivateBackups) { maxPrivateBackups = it; maxPrivateTouched = true }
+                    AppText("每次成功上传私有目录备份后，自动清理超出份数的最旧快照（不限为永久保留）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
+                }
+            }
+        }
+        SectionLabel("上传校验与保留份数")
+        UiCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AppText("上传后校验策略", size = 13.sp, weight = FontWeight.Medium)
+                BinaryChoiceRow(
+                    left = "strict" to "完整回读 SHA-256",
+                    right = "fast" to "快速校验（免全量回读）",
+                    selected = verifyMode,
+                    onChange = { verifyMode = it; verifyModeTouched = true },
+                )
+                AppText(
+                    if (verifyMode == "fast") "快速校验仅核验远端文件大小（免去大文件二次下载，公网提速明显）。"
+                    else "严格模式：每次上传后全量回读远端文件校验 SHA-256，安全性最高。",
+                    size = 11.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 3,
+                )
+                GroupDivider()
+                AppText("远端历史 APK 保留份数", size = 13.sp, weight = FontWeight.Medium)
+                RetentionCountSelector(maxApkVersions) { maxApkVersions = it; maxApkTouched = true }
+                AppText("每次发布新版本后，自动清理超出份数的最旧远端安装包（不限为永久保留）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
             }
         }
         if (split) AppText("分包应用会打包为单个 .apks 归档上传；下载后可在记录页或备份软件中直接安装（有 Root 静默安装，无 Root 拉起系统安装器），暂不支持后台自动静默安装。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
@@ -2494,7 +2601,7 @@ private fun SettingsHub(settings: Settings, root: String, model: SyncViewModel, 
                 Icons.Outlined.Cloud,
             ) { open("connection") }
             GroupDivider()
-            MenuRow("设备、调度与策略", "${settings.deviceName} · ${scheduleSummary(settings)}", Icons.Outlined.Schedule) { open("schedule") }
+            MenuRow("设备与调度", "${settings.deviceName} · ${scheduleSummary(settings)}", Icons.Outlined.Schedule) { open("schedule") }
             GroupDivider()
             MenuRow("配置备份", "导出备份、导入恢复", Icons.Outlined.SettingsBackupRestore) { open("configuration-backup") }
             GroupDivider()
@@ -2645,12 +2752,6 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
     var hour by rememberSaveable(initial.weeklyHour) { mutableStateOf(initial.weeklyHour.toString().padStart(2, '0')) }
     var minute by rememberSaveable(initial.weeklyMinute) { mutableStateOf(initial.weeklyMinute.toString().padStart(2, '0')) }
     var unmetered by rememberSaveable(initial.unmeteredOnly) { mutableStateOf(initial.unmeteredOnly) }
-    var verifyMode by rememberSaveable(initial.verifyMode) { mutableStateOf(initial.verifyMode) }
-    var maxApkVersions by rememberSaveable(initial.maxRemoteApkVersions) { mutableStateOf(initial.maxRemoteApkVersions) }
-    var maxPrivateBackups by rememberSaveable(initial.maxPrivateDataBackups) { mutableStateOf(initial.maxPrivateDataBackups) }
-    var privateCompression by rememberSaveable(initial.privateDataCompression) { mutableStateOf(initial.privateDataCompression) }
-    var privateUserId by rememberSaveable(initial.privateDataUserId) { mutableStateOf(initial.privateDataUserId) }
-    var privatePwdDraft by remember { mutableStateOf("") }
     EditorLayout("保存设置", {
         val h = hour.toIntOrNull(); val m = minute.toIntOrNull()
         if (mode == "weekly" && days.isEmpty()) { model.toast("请选择至少一个星期"); return@EditorLayout }
@@ -2660,16 +2761,7 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
         model.savePreferences(initial.copy(deviceName = modelName,
             intervalMinutes = privateIntervalMinutes(intervalText, intervalUnit).coerceAtLeast(15),
             scheduleMode = mode, weeklyDays = days.sorted(), weeklyHour = h ?: 8, weeklyMinute = m ?: 0,
-            unmeteredOnly = unmetered,
-            verifyMode = verifyMode,
-            maxRemoteApkVersions = maxApkVersions,
-            maxPrivateDataBackups = maxPrivateBackups,
-            privateDataCompression = privateCompression,
-            privateDataUserId = privateUserId))
-        if (privatePwdDraft.isNotBlank()) {
-            model.savePrivateDataPassword(privatePwdDraft)
-            privatePwdDraft = ""
-        }
+            unmeteredOnly = unmetered))
         close()
     }) {
         UiCard {
@@ -2709,67 +2801,6 @@ private fun ScheduleEditor(initial: Settings, model: SyncViewModel, close: () ->
             }
         }
         UiCard(padding = PaddingValues(0.dp)) { ToggleRow("只在 Wi‑Fi 下自动同步", unmetered, { unmetered = it }, "开启后定时自动检查与非本机手动下载仅在 Wi‑Fi 等不计流量网络运行；手动检查及本机 127.0.0.1 OpenList 不受此限制。") }
-        SectionLabel("上传校验与历史版本保留")
-        UiCard {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AppText("上传后校验策略", size = 13.sp, weight = FontWeight.Medium)
-                BinaryChoiceRow(
-                    left = "strict" to "完整回读 SHA-256",
-                    right = "fast" to "快速校验（免全量回读）",
-                    selected = verifyMode,
-                    onChange = { verifyMode = it },
-                )
-                AppText(
-                    if (verifyMode == "fast") "快速校验仅核验远端文件大小（免去大文件二次下载，公网提速明显）；开启「校验后清理本地」的规则仍强制完整 SHA-256 回读。"
-                    else "严格模式：每次上传后全量回读远端文件校验 SHA-256，安全性最高。",
-                    size = 11.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    maxLines = 3,
-                )
-                GroupDivider()
-                AppText("远端历史 APK 保留份数", size = 13.sp, weight = FontWeight.Medium)
-                RetentionCountSelector(maxApkVersions) { maxApkVersions = it }
-                AppText("每次发布新版本后，自动清理该软件超出份数的最旧远端安装包（0/不限为永久保留）。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                GroupDivider()
-                AppText("远端私有目录备份保留份数", size = 13.sp, weight = FontWeight.Medium)
-                RetentionCountSelector(maxPrivateBackups) { maxPrivateBackups = it }
-                AppText("每次成功上传私有目录备份后，自动清理该软件超出份数的最旧快照。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-            }
-        }
-        SectionLabel("私有目录高级选项（Root）")
-        UiCard {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AppText("归档压缩方式", size = 13.sp, weight = FontWeight.Medium)
-                BinaryChoiceRow(
-                    left = "gzip" to "Gzip 压缩 (.tar.gz)",
-                    right = "none" to "极速无压缩 (.tar)",
-                    selected = privateCompression,
-                    onChange = { privateCompression = it },
-                )
-                AppText("大体积应用选「极速无压缩」可大幅缩短打包与恢复耗时。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                GroupDivider()
-                AppText("目标 Android 用户空间", size = 13.sp, weight = FontWeight.Medium)
-                BinaryChoiceRow(
-                    left = "0" to "主用户 (0)",
-                    right = "999" to "应用双开 (999)",
-                    selected = if (privateUserId == 999) "999" else "0",
-                    onChange = { privateUserId = it.toIntOrNull() ?: 0 },
-                )
-                AppText("支持小米应用双开（User 999）私有目录备份与恢复，默认主用户 0。", size = 11.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, maxLines = 2)
-                GroupDivider()
-                EditField(
-                    label = "端到端加密密码（AES-256-GCM）",
-                    value = privatePwdDraft,
-                    onChange = { privatePwdDraft = it },
-                    hint = if (initial.hasPrivateDataPassword) "已启用加密（KeyStore 保护）；留空保持，输入新密码可更新" else "选填（至少 4 位）；设置后私有目录归档自动加密为 .enc 再上传",
-                    keyboardType = KeyboardType.Password,
-                    password = true,
-                )
-                if (initial.hasPrivateDataPassword) {
-                    ActionButton("关闭私有目录加密（清除已保存密码）", { model.savePrivateDataPassword(null) }, Modifier.fillMaxWidth(), primary = false, compact = true)
-                }
-            }
-        }
     }
 }
 
@@ -2897,7 +2928,7 @@ private fun AboutPage(model: SyncViewModel) {
                 Column { AppText("多端同步", weight = FontWeight.SemiBold); AppText("$appVersion · Kotlin / Miuix", size = 12.sp) }
             }
             Spacer(Modifier.height(14.dp))
-            AppText("支持单 APK 与分包（.apks）发布与安装、OpenList WebDAV 与 SFTP 直连 NAS、共享目录去重归档、历史版本自动保留清理与 AES-256-GCM 私有目录加密备份。后台静默安装支持 Root 或免 Root 的 Shizuku 授权，仅应用私有目录备份/恢复需要 Root。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            AppText("支持单 APK 与分包（.apks）发布与安装、OpenList WebDAV 与 SFTP 直连 NAS、共享目录去重归档、软件级历史版本自动保留清理与快速校验。后台静默安装支持 Root 或免 Root 的 Shizuku 授权，仅应用私有目录备份/恢复（支持双开与无压缩）需要 Root。", size = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         }
         UiCard(padding = PaddingValues(0.dp)) {
             MenuRow("检查更新", when {

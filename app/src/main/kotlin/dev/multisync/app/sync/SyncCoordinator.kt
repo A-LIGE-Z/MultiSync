@@ -604,7 +604,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                     currentCoroutineContext().ensureActive()
                     currentFile(SyncScope.BACKUPS, rule.name, "", 0, 0, stage = "扫描备份目录")
                     try {
-                        syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId, settings.verifyMode == "fast", stats, runId)
+                        syncBackup(rule.copy(remotePath = backupUploadPath(rule, settings.fileUploadPath)), cloud, settings.deviceId, false, stats, runId)
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (exception: Exception) { issues++; log(rule.name, "需处理", friendlyError(exception), "error", runId = runId, scope = SyncScope.BACKUPS) }
                     updateRound(SyncScope.BACKUPS, backupRules.size, index + 1, issues)
@@ -799,8 +799,11 @@ class SyncCoordinator(private val application: SyncApplication) {
                 val named = namedApkPath(root, label, vn, vc)
                 val recordPath = "$root/releases/${vc}-${hash.sha256}-${settings.deviceId}.json"
                 val previous = if (cloud.exists(recordPath)) runCatching { SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath).toString(Charsets.UTF_8)) }.getOrNull() else null
+                val defaultRule = application.settings.defaultAppRule()
+                val fastVerify = defaultRule?.verifyMode == "fast"
+                val maxApkVersions = (defaultRule?.maxRemoteApkVersions ?: 0).coerceIn(0, 50)
                 if (previous?.let { it.schema == 1 && it.packageName == pkg && it.versionCode == vc && it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == named } != true) {
-                    cloud.publishNamedApk(named, listOf("$root/packages/${hash.sha256}.apk"), file, hash, fastVerify = settings.verifyMode == "fast") { st -> runBlocking { log(label, st, scope = SyncScope.APPS) } }
+                    cloud.publishNamedApk(named, listOf("$root/packages/${hash.sha256}.apk"), file, hash, fastVerify = fastVerify) { st -> runBlocking { log(label, st, scope = SyncScope.APPS) } }
                     val release = Release(packageName = pkg, label = label, versionCode = vc, versionName = vn,
                         signerDigests = signers(info), apkPath = named, sha256 = hash.sha256, size = hash.size,
                         minSdk = info.applicationInfo?.minSdkVersion ?: 24,
@@ -808,7 +811,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                         publisherId = settings.deviceId, publisherName = settings.deviceName, publishedAt = System.currentTimeMillis())
                     cloud.commitVerified(recordPath, SyncJson.encodeToString(release).toByteArray())
                     runBlocking { dao.addTransfer(TransferRecord(direction = "upload", name = "$label $vn", packageName = pkg, versionName = vn, size = hash.size, status = "success", detail = named)) }
-                    pruneRemoteReleases(cloud, root, pkg, settings.maxRemoteApkVersions, vc, label, 0L)
+                    pruneRemoteReleases(cloud, root, pkg, maxApkVersions, vc, label, 0L)
                 }
             }
         } catch (conflict: RemoteContentConflict) {
@@ -889,11 +892,10 @@ class SyncCoordinator(private val application: SyncApplication) {
         } finally { cloudRef?.close(); tunnel?.close() }
     }
 
-    /** Downloads a remote private data archive, verifies SHA-256, decrypts if needed, and restores it via Root. */
+    /** Downloads a remote private data archive, verifies SHA-256, and restores it via Root. */
     suspend fun downloadAndRestorePrivateData(
         rule: AppRule,
         backup: RemotePrivateDataBackup,
-        overridePassword: String? = null,
     ): PrivateDataManifest = withCurrentTask(SyncScope.APPS, "应用数据恢复", rule.name, TransferDirection.DOWNLOAD) { task ->
         val runId = nextRunId()
         val record = backup.record
@@ -926,14 +928,12 @@ class SyncCoordinator(private val application: SyncApplication) {
                 task.canCancel = false
                 updateTransfer(SyncScope.APPS) { it.copy(canCancel = false, finishingRestore = true, stage = "正在恢复数据", network = null) }
             }
-            val effectivePassword = overridePassword?.takeIf { it.isNotEmpty() }
-                ?: application.settings.privateDataPassword().takeIf { it.isNotEmpty() }
+            val defaultRule = application.settings.defaultAppRule()
             val restored = AppDataBackupManager.restoreArchive(
                 context = application,
                 archiveFile = tempArchive,
                 expectedPackageName = rule.packageName,
-                encryptionPassword = effectivePassword,
-                targetUserIdOverride = record.userId.takeIf { it > 0 } ?: connection.privateDataUserId,
+                targetUserIdOverride = record.userId.takeIf { it > 0 } ?: rule.effectivePrivateDataUserId(defaultRule),
             ) { stage ->
                 runBlocking { log(rule.name, stage, record.archiveName, runId = runId, scope = SyncScope.APPS) }
             }
@@ -972,8 +972,11 @@ class SyncCoordinator(private val application: SyncApplication) {
         runId: Long,
         force: Boolean = false,
     ): PrivateDataRecord? {
-        val currentSettings = application.settings.state.value
-        val targetUserId = currentSettings.privateDataUserId
+        val defaultRule = application.settings.defaultAppRule()
+        val targetUserId = rule.effectivePrivateDataUserId(defaultRule)
+        val compressed = rule.effectivePrivateDataCompression(defaultRule) != "none"
+        val fastVerify = rule.effectiveVerifyMode(defaultRule) == "fast"
+        val maxPrivateBackups = rule.effectiveMaxPrivateDataBackups(defaultRule)
         val interval = rule.privateDataIntervalMinutes
         if (!force && interval > 0) {
             val last = application.settings.privateDataLastBackup(rule.packageName)
@@ -1002,7 +1005,6 @@ class SyncCoordinator(private val application: SyncApplication) {
             }
         }
         currentFile(SyncScope.APPS, rule.name, "打包私有目录", direction = TransferDirection.UPLOAD, category = "私有目录")
-        val encryptionPassword = application.settings.privateDataPassword().takeIf { it.isNotBlank() }
         val packed = AppDataBackupManager.createArchive(
             context = application,
             packageName = rule.packageName,
@@ -1011,8 +1013,7 @@ class SyncCoordinator(private val application: SyncApplication) {
             versionCode = version(installed),
             deviceId = deviceId,
             deviceName = deviceName,
-            compressed = currentSettings.privateDataCompression != "none",
-            encryptionPassword = encryptionPassword,
+            compressed = compressed,
             userId = targetUserId,
         ) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
         try {
@@ -1033,14 +1034,13 @@ class SyncCoordinator(private val application: SyncApplication) {
                 deviceName = deviceName,
                 createdAt = packed.manifest.createdAt,
                 compressed = packed.manifest.compressed,
-                encrypted = packed.manifest.encrypted,
                 userId = packed.manifest.userId,
             )
             runInterruptible(Dispatchers.IO) {
-                cloud.uploadPrivateDataBackup(root, packed.file, record, fastVerify = currentSettings.verifyMode == "fast") { stage ->
+                cloud.uploadPrivateDataBackup(root, packed.file, record, fastVerify = fastVerify) { stage ->
                     runBlocking { log(rule.name, stage, packed.archiveName, runId = runId, scope = SyncScope.APPS) }
                 }
-                prunePrivateDataBackups(cloud, root, rule.packageName, currentSettings.maxPrivateDataBackups, archivePath, rule.name, runId)
+                prunePrivateDataBackups(cloud, root, rule.packageName, maxPrivateBackups, archivePath, rule.name, runId)
             }
             runCatching {
                 AppDataBackupManager.computeFingerprint(rule.packageName, targetUserId)?.let { fp ->
@@ -1053,7 +1053,6 @@ class SyncCoordinator(private val application: SyncApplication) {
                 versionName = record.versionName, size = record.size, status = "success", detail = archivePath))
             val tags = buildList {
                 add(record.sections.joinToString("/"))
-                if (record.encrypted) add("AES-256 加密")
                 if (!record.compressed) add("无压缩")
                 if (record.userId > 0) add("用户 #${record.userId}")
             }.joinToString(" · ")
@@ -1176,12 +1175,15 @@ class SyncCoordinator(private val application: SyncApplication) {
                     else -> null
                 }
             }.distinct()
+            val defaultRule = application.settings.defaultAppRule()
+            val fastVerify = rule.effectiveVerifyMode(defaultRule) == "fast"
+            val maxApkVersions = rule.effectiveMaxRemoteApkVersions(defaultRule)
             cloud.uploadVerified(
                 apkPath,
                 bundle,
                 hash,
                 stage = { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } },
-                fastVerify = connection.verifyMode == "fast",
+                fastVerify = fastVerify,
             )
             // Replace the existing base record for this version when present so the app exposes a single .apks release.
             val releasesDir = "$root/releases"
@@ -1202,7 +1204,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                 publishedAt = System.currentTimeMillis(),
             )
             cloud.commitVerified(recordPath, SyncJson.encodeToString(release).toByteArray())
-            pruneRemoteReleases(cloud, root, rule.packageName, connection.maxRemoteApkVersions, versionCode, rule.name, runId)
+            pruneRemoteReleases(cloud, root, rule.packageName, maxApkVersions, versionCode, rule.name, runId)
             log(rule.name, "已发布 .apks", "${apkBundleFileName(applicationName, versionName, versionCode)} · 基础包 + ${splitFiles.size} 个分包", "success", runId = runId, scope = SyncScope.APPS)
             stats.softwareUpdated.incrementAndGet()
             dao.addTransfer(TransferRecord(direction = "upload", name = apkBundleFileName(applicationName, versionName, versionCode),
@@ -1270,6 +1272,9 @@ class SyncCoordinator(private val application: SyncApplication) {
                             val bytes = cloud.readBytes(recordPath)
                             runCatching { SyncJson.decodeFromString<Release>(bytes.toString(Charsets.UTF_8)) }.getOrNull()
                         } else null
+                        val defaultRule = application.settings.defaultAppRule()
+                        val fastVerify = rule.effectiveVerifyMode(defaultRule) == "fast"
+                        val maxApkVersions = rule.effectiveMaxRemoteApkVersions(defaultRule)
                         if (previous?.let { it.schema == 1 && it.packageName == rule.packageName && it.versionCode == version(installed) &&
                             it.sha256 == hash.sha256 && it.size == hash.size && it.apkPath == apkPath && it.signerDigests == signers(installed) } != true ||
                             (splitFiles.isNotEmpty() && previous.splitPaths.size != splitFiles.size)) {
@@ -1279,7 +1284,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                                 it.schema == 1 && it.packageName == rule.packageName && it.sha256 == hash.sha256 &&
                                     it.size == hash.size && isReleaseApkPath(root, it)
                             }?.apkPath) + listOf(legacyNamedApkPath(root, hash.sha256, applicationName), "$root/packages/${hash.sha256}.apk")
-                            cloud.publishNamedApk(apkPath, reusablePaths, temporary, hash, fastVerify = connection.verifyMode == "fast" && !rule.deleteExportAfterVerify) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
+                            cloud.publishNamedApk(apkPath, reusablePaths, temporary, hash, fastVerify = fastVerify) { stage -> runBlocking { log(rule.name, stage, runId = runId, scope = SyncScope.APPS) } }
                             val release = Release(
                                 packageName = rule.packageName, label = rule.applicationName.ifBlank { rule.name },
                                 versionCode = version(installed), versionName = installed.versionName ?: "",
@@ -1292,7 +1297,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                             )
                             val encoded = SyncJson.encodeToString(release).toByteArray()
                             cloud.commitVerified(recordPath, encoded)
-                            pruneRemoteReleases(cloud, root, rule.packageName, connection.maxRemoteApkVersions, installedVersion, rule.name, runId)
+                            pruneRemoteReleases(cloud, root, rule.packageName, maxApkVersions, installedVersion, rule.name, runId)
                             runBlocking { log(rule.name, "已发布", "版本 ${release.versionName} (${release.versionCode})", "success", runId = runId, scope = SyncScope.APPS) }
                             stats.softwareUpdated.incrementAndGet()
                             runBlocking {
@@ -1303,7 +1308,7 @@ class SyncCoordinator(private val application: SyncApplication) {
                         val exports = listOf(exportName to "", oldNamedExport to hash.sha256, legacyExportName to "")
                             .filter { (name, folder) -> localExportExists(rule, name, folder) }
                         if (rule.deleteExportAfterVerify && exports.isNotEmpty()) {
-                            cloud.verify(apkPath, hash)
+                            if (fastVerify) cloud.verifyQuick(apkPath, hash) else cloud.verify(apkPath, hash)
                             val committed = SyncJson.decodeFromString<Release>(cloud.readBytes(recordPath).toString(Charsets.UTF_8))
                             check(committed.schema == 1 && committed.publisherId == deviceId && committed.size == hash.size &&
                                 committed.packageName == rule.packageName && committed.sha256 == hash.sha256 && committed.apkPath == apkPath &&

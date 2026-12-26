@@ -272,11 +272,6 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun savePrivateDataPassword(password: String?) = action {
-        withContext(Dispatchers.IO) { app.settings.savePrivateDataPassword(password?.trim()) }
-        toast(if (password.isNullOrBlank()) "已关闭私有目录备份加密" else "已保存私有目录加密密码（KeyStore 保护）")
-    }
-
     fun notifyInstallHint(text: String) {
         notify(text)
         toast(text)
@@ -1621,7 +1616,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup, overridePassword: String? = null) {
+    fun restorePrivateData(rule: AppRule, backup: RemotePrivateDataBackup) {
         val state = mutablePrivateData.value
         if (state.busy) return
         if (state.stale || state.packageName != rule.packageName || backup !in state.backups ||
@@ -1633,7 +1628,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val restored = withContext(Dispatchers.IO) {
-                    app.coordinator.downloadAndRestorePrivateData(rule, backup, overridePassword)
+                    app.coordinator.downloadAndRestorePrivateData(rule, backup)
                 }
                 toast("已恢复 ${rule.name} 私有目录（${restored.sections.joinToString("/")}），可重新打开应用")
                 mutablePrivateData.value = mutablePrivateData.value.copy(busy = false)

@@ -22,8 +22,8 @@ class RetentionPolicyTest {
         ),
     )
 
-    private fun privateBackup(pkg: String, ts: String, createdAt: Long, encrypted: Boolean = false): RemotePrivateDataBackup {
-        val name = privateDataArchiveName("Demo", ts, compressed = true, encrypted = encrypted)
+    private fun privateBackup(pkg: String, ts: String, createdAt: Long): RemotePrivateDataBackup {
+        val name = privateDataArchiveName("Demo", ts, compressed = true)
         return RemotePrivateDataBackup(
             directory = "apps/Demo",
             record = PrivateDataRecord(
@@ -35,7 +35,6 @@ class RetentionPolicyTest {
                 size = 2048,
                 sections = listOf("user"),
                 createdAt = createdAt,
-                encrypted = encrypted,
             ),
         )
     }

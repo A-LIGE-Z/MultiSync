@@ -27,7 +27,6 @@ data class PrivateDataManifest(
     val deviceName: String = "",
     val createdAt: Long = 0,
     val compressed: Boolean = true,
-    val encrypted: Boolean = false,
     val userId: Int = 0,
 )
 
@@ -47,7 +46,6 @@ data class PrivateDataRecord(
     val deviceName: String = "",
     val createdAt: Long = 0,
     val compressed: Boolean = true,
-    val encrypted: Boolean = false,
     val userId: Int = 0,
 )
 
@@ -56,7 +54,7 @@ data class RemotePrivateDataBackup(val directory: String, val record: PrivateDat
 fun formatPrivateDataTimestamp(timeMillis: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date(timeMillis))
 
-private val PRIVATE_DATA_ARCHIVE_SUFFIXES = listOf(".tar.gz.enc", ".tar.enc", ".tar.gz", ".tar")
+private val PRIVATE_DATA_ARCHIVE_SUFFIXES = listOf(".tar.gz", ".tar")
 
 fun isPrivateDataArchiveName(name: String): Boolean =
     !name.contains('/') && !name.contains('\\') && PRIVATE_DATA_ARCHIVE_SUFFIXES.any { name.endsWith(it, ignoreCase = true) }
@@ -71,13 +69,9 @@ fun privateDataArchiveName(
     applicationName: String,
     timestamp: String,
     compressed: Boolean = true,
-    encrypted: Boolean = false,
 ): String {
     require(timestamp.matches(Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}-\\d{2}-\\d{2}"))) { "私有目录备份时间戳无效" }
-    val ext = buildString {
-        append(if (compressed) ".tar.gz" else ".tar")
-        if (encrypted) append(".enc")
-    }
+    val ext = if (compressed) ".tar.gz" else ".tar"
     return "${applicationFolderName(applicationName)}私有目录文件$timestamp$ext"
 }
 
