@@ -11,8 +11,8 @@ android {
         applicationId = providers.gradleProperty("qaApplicationId").getOrElse("dev.multisync.app")
         minSdk = 24
         targetSdk = 37
-        versionCode = 74
-        versionName = "0.1.73"
+        versionCode = 75
+        versionName = "0.1.74"
         buildConfigField("String", "GITHUB_REPO", "\"A-LIGE-Z/MultiSync\"")
     }
     buildFeatures { compose = true; buildConfig = true }

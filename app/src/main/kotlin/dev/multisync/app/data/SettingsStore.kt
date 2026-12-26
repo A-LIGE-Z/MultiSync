@@ -52,9 +52,9 @@ internal class ConnectionSnapshot(val settings: Settings, val password: String, 
 val DEFAULT_UPDATE_PROXIES = listOf(
     "https://ghproxy.net/",
     "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://hk.gh-proxy.com/",
     "https://ghfast.top/",
-    "https://mirror.ghproxy.com/",
-    "https://github.moeyy.xyz/",
 ).joinToString("\n")
 
 class SettingsStore(context: Context) {

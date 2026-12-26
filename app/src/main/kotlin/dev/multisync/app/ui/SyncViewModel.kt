@@ -21,6 +21,8 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import dev.multisync.app.data.TaskLog
 import dev.multisync.app.sync.ApkDownloadWorker
+import dev.multisync.app.sync.AppUpdateChecker
+import dev.multisync.app.sync.ReleaseCheckResult
 import dev.multisync.app.sync.SyncTransferState
 import dev.multisync.app.sync.apkConnectionKey
 import java.io.File
@@ -170,8 +172,6 @@ private fun sanitizeFileName(name: String): String =
     name.trim().map { if (it.isISOControl() || it in "/\\<>:\"|?*") '_' else it }.joinToString("")
         .trim().trimEnd('.', ' ').take(120).ifBlank { "文件" }
 
-private data class ReleaseInfo(val tag: String, val apkUrl: String?, val apkName: String?)
-
 private fun compareVersion(a: String, b: String): Int {
     fun parts(s: String) = s.split('.', '-', '+', '_').mapNotNull { it.toIntOrNull() }
     val pa = parts(a); val pb = parts(b)
@@ -257,7 +257,8 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     /** Silent version check when the app opens; shows a prompt only for a newer, not-yet-ignored version. */
     fun checkUpdateOnLaunch() {
         viewModelScope.launch {
-            val info = runCatching { withContext(Dispatchers.IO) { fetchLatestRelease() } }.getOrNull() ?: return@launch
+            val info = runCatching { fetchLatestRelease() }.getOrNull() ?: return@launch
+            info.winningProxy?.let { preferredUpdateProxy = it }
             val tagVer = info.tag.removePrefix("v").removePrefix("V").trim()
             val current = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull().orEmpty()
             if (compareVersion(tagVer, current) <= 0) return@launch
@@ -386,12 +387,16 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableAppUpdateTransfer = MutableStateFlow(SyncTransferState(direction = TransferDirection.DOWNLOAD, category = "应用更新"))
     val appUpdateTransfer = mutableAppUpdateTransfer.asStateFlow()
     private var appUpdateJob: Job? = null
+    @Volatile private var preferredUpdateProxy: String? = null
     private val updateHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.MINUTES)
             .build()
+    }
+    private val updateCheckClient: OkHttpClient by lazy {
+        AppUpdateChecker.newCheckClient(updateHttpClient)
     }
 
     /**
@@ -1856,8 +1861,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         if (mutableAppUpdate.value.checking) return@action
         mutableAppUpdate.value = AppUpdateState(checking = true)
         try {
-            val info = withContext(Dispatchers.IO) { fetchLatestRelease() }
+            val info = fetchLatestRelease()
             if (info == null) { mutableAppUpdate.value = AppUpdateState(error = "GitHub 上还没有发布版本"); return@action }
+            info.winningProxy?.let { preferredUpdateProxy = it }
             val tagVer = info.tag.removePrefix("v").removePrefix("V").trim()
             val current = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull().orEmpty()
             if (compareVersion(tagVer, current) <= 0) {
@@ -1899,9 +1905,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         appUpdateJob = viewModelScope.launch {
             try {
                 val (installUri, savedLabel) = runInterruptible(Dispatchers.IO) {
-                    val proxies = settings.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
+                    val configuredProxies = settings.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
                         .map { if (it.endsWith("/")) it else "$it/" }.toList()
-                    val candidates = (proxies.map { it + target.url } + target.url).distinct()
+                    val orderedProxies = (listOfNotNull(preferredUpdateProxy) + configuredProxies).distinct()
+                    val candidates = (orderedProxies.map { it + target.url } + target.url).distinct()
                     val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
                     app.cacheDir.listFiles { _, n -> n.startsWith("install-update-") && n.endsWith(".apk") }
                         ?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
@@ -2039,35 +2046,9 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun fetchLatestRelease(): ReleaseInfo? {
-        val apiUrl = "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
-        val proxies = app.settings.state.value.updateProxies.lineSequence().map(String::trim).filter(String::isNotBlank)
-            .map { if (it.endsWith("/")) it else "$it/" }.toList()
-        var lastError: Exception? = null
-        for (url in (listOf(apiUrl) + proxies.map { it + apiUrl }).distinct()) {
-            try {
-                val request = Request.Builder().url(url)
-                    .header("Accept", "application/vnd.github+json").header("User-Agent", "MultiSync").build()
-                updateHttpClient.newCall(request).execute().use { response ->
-                    if (response.code == 404) return null
-                    if (!response.isSuccessful) error("GitHub 返回 HTTP ${response.code}")
-                    val body = response.body?.string() ?: return null
-                    val obj = org.json.JSONObject(body)
-                    val tag = obj.optString("tag_name")
-                    if (tag.isBlank()) return null
-                    var apkUrl: String? = null
-                    var apkName: String? = null
-                    val assets = obj.optJSONArray("assets")
-                    if (assets != null) for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
-                        val n = asset.optString("name")
-                        if (n.endsWith(".apk", ignoreCase = true)) { apkUrl = asset.optString("browser_download_url"); apkName = n; break }
-                    }
-                    return ReleaseInfo(tag, apkUrl, apkName)
-                }
-            } catch (error: Exception) { lastError = error }
-        }
-        throw lastError ?: IllegalStateException("GitHub 检查更新失败")
+    private suspend fun fetchLatestRelease(): ReleaseCheckResult? {
+        val candidates = AppUpdateChecker.buildCandidates(BuildConfig.GITHUB_REPO, app.settings.state.value.updateProxies)
+        return AppUpdateChecker.fetchLatest(updateCheckClient, BuildConfig.GITHUB_REPO, candidates)
     }
 
     fun cancelAppsSync() = cancelScope(SyncScope.APPS, appsTransfer.value, appsQueued)
